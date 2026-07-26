@@ -1,0 +1,21 @@
+menu "WiFi Configuration"
+
+    config ESP_WIFI_SSID
+        string "WiFi SSID"
+        default "myssid"
+        help
+            WiFi SSID to connect to.
+
+    config ESP_WIFI_PASSWORD
+        string "WiFi Password"
+        default "mypassword"
+        help
+            WiFi password to use.
+
+    config ESP_WIFI_MAX_RETRY
+        int "Maximum retry attempts"
+        default 5
+        help
+            Maximum number of WiFi connection retry attempts.
+
+endmenu
