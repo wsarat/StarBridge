@@ -38,10 +38,15 @@ static void log_hex(const char *prefix, const uint8_t *data, uint16_t len) {
 //   raw[6] = PaperPresent(b1=0x02)
 //   raw[7] = ETB counter (dynamic - updated from etb_state before send)
 //   raw[8] = Presenter state (0 = no presenter)
+//
+// paperPresent (raw[6] bit 1): set to 1 when paper is present.
+// In beginCheckedBlock while loop, the SDK waits for:
+//   etbCounter==1 && !paperPresent
+// Since this bridge has no paper sensor, we report paper as absent (0x00)
+// so the loop exits immediately once ETB reaches 1.
 // ================================================================
-// raw[6] = 0x02 = Paper Present. raw[7] is placeholder, updated when sent.
 static uint8_t asb_status[] = {
-    0x23, 0x86, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00
+    0x23, 0x86, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
 // ===================== Default Model Info =====================
@@ -67,8 +72,22 @@ static uint16_t model_info_response_len = 0;
 // ETB counter incremented when 0x17 (ETB) byte seen, reset by ESC RS E
 static uint8_t etb_state = 0;
 
+// Encode etb_state into raw[7] bit positions expected by SDK x.b():
+//   SDK: ((b7 & 2)>>1) | ((b7 & 96)>>2) | ((b7 & 8)>>1) | ((b7 & 4)>>1)
+//   Maps: counter bit0 → raw bit1 (0x02), bit1 → raw bit2 (0x04),
+//         bit2 → raw bit3 (0x08), bit3 → raw bit5 (0x20), bit4 → raw bit6 (0x40)
+static uint8_t encode_etb(uint8_t counter) {
+    uint8_t r = 0;
+    if (counter & 0x01) r |= 0x02;
+    if (counter & 0x02) r |= 0x04;
+    if (counter & 0x04) r |= 0x08;
+    if (counter & 0x08) r |= 0x20;
+    if (counter & 0x10) r |= 0x40;
+    return r;
+}
+
 static void send_asb(void) {
-    asb_status[7] = etb_state;
+    asb_status[7] = encode_etb(etb_state);
     bt_spp_send(asb_status, sizeof(asb_status));
 }
 
@@ -160,6 +179,14 @@ static void resolve_model_info(const uint8_t *client_mac) {
     }
 }
 
+// ===================== Pending ASB Flag =====================
+// Deferred ASB sending: when processing a buffer with multiple commands
+// (e.g., beginCheckedBlock batch), we defer sending ASB until all commands
+// in the buffer are processed. This ensures the ETB counter has been
+// updated before the ASB is sent, and avoids sending multiple ASBs
+// in one batch (which confuses the SDK's read buffer parser).
+static bool pending_asb = false;
+
 // ===================== Local Command Handling =====================
 // Reverse-engineered from StarIOSDK decompilation:
 //
@@ -170,7 +197,7 @@ static void resolve_model_info(const uint8_t *client_mac) {
 //            (raster mode + status + ETB reset + status + ACK)
 //
 // Status commands (StarLine):
-//   ESC GS ETX s=4  → ASB response
+//   ESC GS ETX s=4  → ASB response (deferred if pending_asb set)
 //   ESC GS ETX s=0  → 1B 1D 03 00 n1 n2 etb_state 00
 //   ESC GS ETX s=1  → 1B 1D 03 01 n1 n2 etb_state 00
 //   ESC GS ETX s=5 n1=2 → 1B 1D 03 05 02 n2 n2 00
@@ -187,9 +214,9 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
         uint8_t n2 = data[5];
 
         if (s == 0x04) {
-            // ESC GS ETX s=4 → peripheral polling → ASB status
-            ESP_LOGI(TAG, "Local: ESC GS ETX s=4 → ASB status");
-            send_asb();
+            // ESC GS ETX s=4 → peripheral polling → ASB status (deferred)
+            ESP_LOGI(TAG, "Local: ESC GS ETX s=4 → ASB pending");
+            pending_asb = true;
             return 6;
 
         } else if (s == 0x00 || s == 0x01) {
@@ -228,21 +255,26 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
         return 3;
     }
 
-    // ESC * r B (1B 2A 72 42) — select raster mode → echo + NUL
+    // ESC * r B (1B 2A 72 42) — select raster mode (consumed, NO ack)
+    // Real Star printers don't ack this. Sending an ack corrupts the
+    // response buffer that d() reads (ack starts with 0x1B which confuses
+    // the fragment length decoder x.a()).
     if (len >= 4 && data[0] == 0x1B && data[1] == 0x2A && data[2] == 0x72 && data[3] == 0x42) {
-        ESP_LOGI(TAG, "Local: ESC * r B → raster mode ack");
-        const uint8_t ack[] = {0x1B, 0x2A, 0x72, 0x42, 0x00};
-        bt_spp_send(ack, sizeof(ack));
+        ESP_LOGI(TAG, "Consumed: ESC * r B (raster mode)");
         return 4;
     }
 
-    // ESC RS E (1B 1E 45 [n1] [n2]) — ETB reset, no response, resets ETB counter
-    // Handshake Query 3 sends 5 bytes: 1B 1E 45 n1 n2
-    // beginCheckedBlock sends 4 bytes: 1B 1E 45 00 (n2 omitted)
+    // ESC RS E (1B 1E 45 [n1]) — ETB reset, no response, resets ETB counter
+    // beginCheckedBlock sends 4 bytes: 1B 1E 45 00 (n1=0)
+    // Some handshakes send 5 bytes: 1B 1E 45 00 00 (n1=0, n2=0)
+    // The 5-byte variant's extra byte is always 0x00 (n2). Since we can't
+    // distinguish the two cases without look-ahead, and consuming 5 bytes
+    // eats the ETB (0x17) that follows in beginCheckedBlock, always consume 4.
+    // The extra 0x00 byte from the 5-byte variant will simply be forwarded.
     if (len >= 4 && data[0] == 0x1B && data[1] == 0x1E && data[2] == 0x45) {
-        ESP_LOGI(TAG, "Consumed: ESC RS E (ETB reset, %d bytes)", len >= 5 ? 5 : 4);
+        ESP_LOGI(TAG, "Consumed: ESC RS E (ETB reset)");
         etb_state = 0;
-        return (len >= 5) ? 5 : 4;
+        return 4;
     }
 
     // ETB (0x17) — end transmission block, increments ETB counter, no response
@@ -353,12 +385,17 @@ static void bt_receive_task(void *arg) {
             bt_spp_free(data);
         } else {
             if (buf_len > 0) {
-                // On first data from new client, resolve model info for this MAC
-                static bool model_resolved = false;
-                if (!model_resolved) {
+                // Track SPP connection state to reset session flags on reconnect
+                static bool spp_was_connected = false;
+                if (!spp_was_connected && bt_spp_is_connected()) {
+                    spp_was_connected = true;
+                    pending_asb = false;
+                    ESP_LOGI(TAG, "New BT client connected, resolving model info");
                     const uint8_t *client_mac = bt_spp_get_client_mac();
                     resolve_model_info(client_mac);
-                    model_resolved = true;
+                } else if (!bt_spp_is_connected()) {
+                    spp_was_connected = false;
+                    pending_asb = false;
                 }
 
                 // Process buffer: handle local commands, forward rest to WiFi
@@ -370,6 +407,15 @@ static void bt_receive_task(void *arg) {
                     } else {
                         break;
                     }
+                }
+
+                // Flush any pending ASB (deferred to ensure ETB counter is correct
+                // before sending). Multiple ESC GS ETX s=4 in one batch are collapsed
+                // into a single ASB with the final ETB state.
+                if (pending_asb) {
+                    ESP_LOGI(TAG, "Sending deferred ASB (etb=%d)", etb_state);
+                    pending_asb = false;
+                    send_asb();
                 }
 
                 // Forward remaining data to WiFi
