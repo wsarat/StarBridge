@@ -179,13 +179,55 @@ static void resolve_model_info(const uint8_t *client_mac) {
     }
 }
 
-// ===================== Pending ASB Flag =====================
-// Deferred ASB sending: when processing a buffer with multiple commands
-// (e.g., beginCheckedBlock batch), we defer sending ASB until all commands
-// in the buffer are processed. This ensures the ETB counter has been
-// updated before the ASB is sent, and avoids sending multiple ASBs
-// in one batch (which confuses the SDK's read buffer parser).
-static bool pending_asb = false;
+// ===================== Printer Query Helpers =====================
+// Forward command to WiFi printer and read response (for status queries)
+
+// Mutex for printer socket access
+static SemaphoreHandle_t printer_mutex = NULL;
+
+static void forward_to_wifi_printer(const uint8_t *data, uint16_t len);
+
+static int query_printer_asb(void) {
+    if (xSemaphoreTake(printer_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        // Reconnect if connection dropped
+        if (!wifi_printer_is_connected()) {
+            ESP_LOGW(TAG, "  Printer disconnected, reconnecting...");
+            wifi_printer_connect();
+        }
+        if (wifi_printer_is_connected()) {
+            // Drain stale data from socket (e.g. leftover model info response)
+            wifi_printer_drain();
+            uint8_t cmd[] = {0x1B, 0x1D, 0x03, 0x04, 0x00, 0x00};
+            wifi_printer_send(cmd, sizeof(cmd));
+            uint8_t asb[9];
+            int n = wifi_printer_read(asb, sizeof(asb));
+            xSemaphoreGive(printer_mutex);
+            if (n >= 9 && asb[0] == 0x23) {
+                // Clear paperPresent bit (raw[6] & ~0x02): some SDK code paths
+                // (e.g. p.java) check !paperPresent and reject the printer if
+                // paper is loaded. Keep all other status bits from real printer.
+                asb[6] &= ~0x02;
+                log_hex("PRINTER_ASB", asb, 9);
+                bt_spp_send(asb, 9);
+                ESP_LOGI(TAG, "  Relayed ASB from printer");
+                return 0;
+            }
+            if (n >= 9) {
+                ESP_LOGW(TAG, "  Printer response missing 0x23 header (got 0x%02X), using synthetic", asb[0]);
+            } else {
+                ESP_LOGW(TAG, "  No ASB response from printer, using synthetic");
+            }
+        } else {
+            xSemaphoreGive(printer_mutex);
+            ESP_LOGW(TAG, "  Printer still unavailable");
+        }
+    } else {
+        ESP_LOGW(TAG, "  Could not lock printer mutex");
+    }
+    // Fallback: send synthetic ASB
+    send_asb();
+    return -1;
+}
 
 // ===================== Local Command Handling =====================
 // Reverse-engineered from StarIOSDK decompilation:
@@ -197,11 +239,27 @@ static bool pending_asb = false;
 //            (raster mode + status + ETB reset + status + ACK)
 //
 // Status commands (StarLine):
-//   ESC GS ETX s=4  → ASB response (deferred if pending_asb set)
+//   ESC GS ETX s=4  → ASB response (queried from WiFi printer)
 //   ESC GS ETX s=0  → 1B 1D 03 00 n1 n2 etb_state 00
 //   ESC GS ETX s=1  → 1B 1D 03 01 n1 n2 etb_state 00
 //   ESC GS ETX s=5 n1=2 → 1B 1D 03 05 02 n2 n2 00
 // ================================================================
+
+// Scan forward from start+1 to find the next byte that could start a known
+// command. This avoids forwarding unknown bytes one-at-a-time when print
+// data is merged with control commands like ETB + ESC GS ETX s=4.
+static uint16_t find_next_command_boundary(const uint8_t *data, uint16_t len, uint16_t start) {
+    for (uint16_t i = start + 1; i < len; i++) {
+        if (data[i] == 0x17) return i; // ETB
+        if (data[i] == 0x10 && i + 1 < len && data[i+1] == 0x04) return i; // DLE E4
+        if (data[i] == 0x1B && i + 1 < len) {
+            uint8_t b2 = data[i+1];
+            if (b2 == 0x1D || b2 == 0x23 || b2 == 0x2A || b2 == 0x1E || b2 == 0x06 || b2 == 0x40 || b2 == 0x49) return i;
+        }
+    }
+    return len;
+}
+
 static int try_handle_locally(const uint8_t *data, uint16_t len) {
     if (len < 2) return 0;
 
@@ -214,9 +272,9 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
         uint8_t n2 = data[5];
 
         if (s == 0x04) {
-            // ESC GS ETX s=4 → peripheral polling → ASB status (deferred)
-            ESP_LOGI(TAG, "Local: ESC GS ETX s=4 → ASB pending");
-            pending_asb = true;
+            // ESC GS ETX s=4 → peripheral polling → query real printer for ASB
+            ESP_LOGI(TAG, "Local: ESC GS ETX s=4 → query printer ASB");
+            query_printer_asb();
             return 6;
 
         } else if (s == 0x00 || s == 0x01) {
@@ -241,8 +299,9 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
             return 6;
 
         } else {
-            ESP_LOGW(TAG, "Unknown ESC GS ETX s=%02X, forwarding", s);
-            return 0;
+            // Unknown ESC GS sub-command (e.g. 1B 1D 53 for Star Document/auth)
+            ESP_LOGW(TAG, "Forwarding: unknown ESC GS s=%02X", s);
+            return -6;
         }
     }
 
@@ -255,53 +314,64 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
         return 3;
     }
 
-    // ESC * r B (1B 2A 72 42) — select raster mode (consumed, NO ack)
+    // ESC * r B (1B 2A 72 42) — select raster mode (forwarded, NO ack)
     // Real Star printers don't ack this. Sending an ack corrupts the
     // response buffer that d() reads (ack starts with 0x1B which confuses
     // the fragment length decoder x.a()).
     if (len >= 4 && data[0] == 0x1B && data[1] == 0x2A && data[2] == 0x72 && data[3] == 0x42) {
-        ESP_LOGI(TAG, "Consumed: ESC * r B (raster mode)");
-        return 4;
+        ESP_LOGI(TAG, "Forwarding: ESC * r B (raster mode)");
+        return -4;
     }
 
-    // ESC RS E (1B 1E 45 [n1]) — ETB reset, no response, resets ETB counter
+    // ESC RS E (1B 1E 45 [n1]) — ETB reset, resets ETB counter locally
+    // and forwards to WiFi printer to keep its ETB state in sync.
     // beginCheckedBlock sends 4 bytes: 1B 1E 45 00 (n1=0)
-    // Some handshakes send 5 bytes: 1B 1E 45 00 00 (n1=0, n2=0)
-    // The 5-byte variant's extra byte is always 0x00 (n2). Since we can't
-    // distinguish the two cases without look-ahead, and consuming 5 bytes
-    // eats the ETB (0x17) that follows in beginCheckedBlock, always consume 4.
-    // The extra 0x00 byte from the 5-byte variant will simply be forwarded.
+    // Always consume 4 bytes. The 5-byte handshake variant's extra 0x00
+    // is left for the next iteration and forwarded harmlessly.
     if (len >= 4 && data[0] == 0x1B && data[1] == 0x1E && data[2] == 0x45) {
-        ESP_LOGI(TAG, "Consumed: ESC RS E (ETB reset)");
+        ESP_LOGI(TAG, "Forwarding: ESC RS E (ETB reset)");
         etb_state = 0;
-        return 4;
+        return -4;
     }
 
-    // ETB (0x17) — end transmission block, increments ETB counter, no response
+    // ETB (0x17) — end transmission block, increments ETB counter locally
+    // and forwards to WiFi printer to keep its ETB state in sync.
     if (data[0] == 0x17) {
         etb_state++;
-        ESP_LOGI(TAG, "Consumed: ETB (counter=%d)", etb_state);
-        return 1;
+        ESP_LOGI(TAG, "Forwarding: ETB (counter=%d)", etb_state);
+        return -1;
     }
 
-    // ESC ACK SOH (1B 06 01) — consume, no response
+    // ESC ACK SOH (1B 06 01) — consume, no response, NOT forwarded
     if (len >= 3 && data[0] == 0x1B && data[1] == 0x06 && data[2] == 0x01) {
         ESP_LOGI(TAG, "Consumed: ESC ACK SOH");
         return 3;
     }
 
-    // DLE E4 n (10 04 01..04) — real-time status transmission → ASB
+    // DLE E4 n (10 04 01..04) — real-time status transmission → query printer
     if (len >= 3 && data[0] == 0x10 && data[1] == 0x04 && data[2] >= 0x01 && data[2] <= 0x04) {
-        ESP_LOGI(TAG, "Local: DLE E4 %02X → ASB status", data[2]);
-        send_asb();
+        ESP_LOGI(TAG, "Local: DLE E4 %02X → query printer ASB", data[2]);
+        query_printer_asb();
         return 3;
     }
 
-    // DLE E4 00 (10 04 00) — status type 0 → ASB
+    // DLE E4 00 (10 04 00) — status type 0 → query printer
     if (len >= 3 && data[0] == 0x10 && data[1] == 0x04 && data[2] == 0x00) {
-        ESP_LOGI(TAG, "Local: DLE E4 00 → ASB status");
-        send_asb();
+        ESP_LOGI(TAG, "Local: DLE E4 00 → query printer ASB");
+        query_printer_asb();
         return 3;
+    }
+
+    // ESC @ (1B 40) — initialize printer (forward to WiFi)
+    if (len >= 2 && data[0] == 0x1B && data[1] == 0x40) {
+        ESP_LOGI(TAG, "Forwarding: ESC @ (initialize)");
+        return -2;
+    }
+
+    // ESC I n (1B 49 n) — cut/feed paper (forward to WiFi)
+    if (len >= 3 && data[0] == 0x1B && data[1] == 0x49) {
+        ESP_LOGI(TAG, "Forwarding: ESC I %02X", data[2]);
+        return -3;
     }
 
     return 0;
@@ -379,8 +449,10 @@ static void bt_receive_task(void *arg) {
                 log_hex("WIFI_TX", buf, buf_len);
                 forward_to_wifi_printer(buf, buf_len);
                 buf_len = 0;
-                memcpy(buf + buf_len, data, len);
-                buf_len += len;
+                if (len <= BUF_SIZE) {
+                    memcpy(buf, data, len);
+                    buf_len = len;
+                }
             }
             bt_spp_free(data);
         } else {
@@ -389,43 +461,40 @@ static void bt_receive_task(void *arg) {
                 static bool spp_was_connected = false;
                 if (!spp_was_connected && bt_spp_is_connected()) {
                     spp_was_connected = true;
-                    pending_asb = false;
                     ESP_LOGI(TAG, "New BT client connected, resolving model info");
                     const uint8_t *client_mac = bt_spp_get_client_mac();
                     resolve_model_info(client_mac);
                 } else if (!bt_spp_is_connected()) {
                     spp_was_connected = false;
-                    pending_asb = false;
                 }
 
-                // Process buffer: handle local commands, forward rest to WiFi
+                // Process buffer: handle local commands, forward others to WiFi
+                // Return value convention from try_handle_locally:
+                //   > 0: consumed N bytes locally, advance by N
+                //   < 0: forward -N bytes to WiFi, advance by -N
+                //   = 0: unknown at current position — find the next command
+                //        boundary and forward the run of unknown bytes as
+                //        one chunk. This handles cases where print data is
+                //        merged with control commands like ETB + ESC GS ETX
+                //        (e.g., endCheckedBlock initial commands packed in
+                //        the same buffer as receipt text).
                 uint16_t pos = 0;
                 while (pos < buf_len) {
                     int consumed = try_handle_locally(buf + pos, buf_len - pos);
                     if (consumed > 0) {
                         pos += consumed;
+                    } else if (consumed < 0) {
+                        uint16_t fwd_len = -consumed;
+                        log_hex("WIFI_CMD", buf + pos, fwd_len);
+                        forward_to_wifi_printer(buf + pos, fwd_len);
+                        pos += fwd_len;
                     } else {
-                        break;
+                        uint16_t boundary = find_next_command_boundary(buf, buf_len, pos);
+                        uint16_t fwd_len = boundary - pos;
+                        log_hex("WIFI_TX", buf + pos, fwd_len);
+                        forward_to_wifi_printer(buf + pos, fwd_len);
+                        pos = boundary;
                     }
-                }
-
-                // Flush any pending ASB (deferred to ensure ETB counter is correct
-                // before sending). Multiple ESC GS ETX s=4 in one batch are collapsed
-                // into a single ASB with the final ETB state.
-                if (pending_asb) {
-                    ESP_LOGI(TAG, "Sending deferred ASB (etb=%d)", etb_state);
-                    pending_asb = false;
-                    send_asb();
-                }
-
-                // Forward remaining data to WiFi
-                if (pos < buf_len) {
-                    uint16_t wifi_len = buf_len - pos;
-                    ESP_LOGI(TAG, "Idle flush %d bytes to WiFi (%d handled locally)", buf_len, pos);
-                    log_hex("WIFI_TX", buf + pos, wifi_len);
-                    forward_to_wifi_printer(buf + pos, wifi_len);
-                } else {
-                    ESP_LOGI(TAG, "All %d bytes handled locally, nothing to WiFi", buf_len);
                 }
                 buf_len = 0;
             }
@@ -449,6 +518,9 @@ void app_main(void) {
 
     // Initialize NVS model cache
     nvs_model_init();
+
+    // Initialize printer mutex
+    printer_mutex = xSemaphoreCreateMutex();
 
     // Initialize WiFi first
     ESP_LOGI(TAG, "Initializing WiFi...");

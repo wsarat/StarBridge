@@ -23,6 +23,9 @@ int wifi_printer_send(const uint8_t *data, uint16_t len);
 // Read data from WiFi printer
 int wifi_printer_read(uint8_t *buf, uint16_t bufsize);
 
+// Drain any pending data in the socket receive buffer (short timeout)
+void wifi_printer_drain(void);
+
 // Close WiFi printer connection
 void wifi_printer_close(void);
 

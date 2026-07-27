@@ -199,6 +199,16 @@ int wifi_printer_read(uint8_t *buf, uint16_t bufsize) {
     return ret;
 }
 
+void wifi_printer_drain(void) {
+    if (printer_sock < 0) return;
+    uint8_t drain_buf[64];
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 10000 };
+    setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    while (recv(printer_sock, drain_buf, sizeof(drain_buf), 0) > 0) { }
+    struct timeval tv_normal = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_normal, sizeof(tv_normal));
+}
+
 void wifi_printer_close(void) {
     if (printer_sock >= 0) {
         close(printer_sock);
