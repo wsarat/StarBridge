@@ -20,21 +20,36 @@
 #include <sys/select.h>
 #include <stdbool.h>
 
+// Kconfig defaults if not set via menuconfig
+#ifndef CONFIG_SETUP_BUTTON_GPIO
+#define CONFIG_SETUP_BUTTON_GPIO 39
+#endif
+#ifndef CONFIG_AP_SSID
+#define CONFIG_AP_SSID "StarBridge-Setup"
+#endif
+#ifndef CONFIG_AP_CHANNEL
+#define CONFIG_AP_CHANNEL 6
+#endif
+
 static const char *TAG = "wifi_client";
 
 static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
-#define WIFI_SSID      CONFIG_ESP_WIFI_SSID
-#define WIFI_PASS      CONFIG_ESP_WIFI_PASSWORD
 #define WIFI_MAX_RETRY CONFIG_ESP_WIFI_MAX_RETRY
 
 static int printer_sock = -1;
 static esp_netif_t *s_sta_netif = NULL;
+static bool s_setup_mode = false;
+static bool s_common_inited = false;
 
 esp_netif_t *wifi_get_sta_netif(void) {
     return s_sta_netif;
+}
+
+bool wifi_is_setup_mode(void) {
+    return s_setup_mode;
 }
 
 static void event_handler(void* arg, esp_event_base_t event_base,
@@ -42,6 +57,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        ESP_LOGI(TAG, "STA disconnected, auto-reconnecting...");
         esp_wifi_connect();
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
@@ -52,15 +68,13 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     }
 }
 
-void wifi_init_sta(void) {
-    ESP_LOGI(TAG, "Initializing WiFi...");
+static void wifi_common_init(void) {
+    if (s_common_inited) return;
+    s_common_inited = true;
 
     s_wifi_event_group = xEventGroupCreate();
-
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    s_sta_netif = esp_netif_create_default_wifi_sta();
-
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
@@ -70,6 +84,36 @@ void wifi_init_sta(void) {
                                                         &event_handler, NULL, &instance_any_id));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                         &event_handler, NULL, &instance_got_ip));
+}
+
+void wifi_init_ap(void) {
+    s_setup_mode = true;
+    wifi_common_init();
+    esp_netif_create_default_wifi_ap();
+
+    wifi_config_t wifi_config = {
+        .ap = {
+            .ssid = CONFIG_AP_SSID,
+            .ssid_len = strlen(CONFIG_AP_SSID),
+            .channel = CONFIG_AP_CHANNEL,
+            .max_connection = 4,
+            .authmode = WIFI_AUTH_OPEN,
+        },
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "AP mode started, SSID: %s, IP: 192.168.4.1", CONFIG_AP_SSID);
+}
+
+void wifi_init_sta(void) {
+    settings_t s;
+    settings_load(&s);
+
+    ESP_LOGI(TAG, "Initializing WiFi STA...");
+    wifi_common_init();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
 
     wifi_config_t wifi_config = {
         .sta = {
@@ -78,14 +122,14 @@ void wifi_init_sta(void) {
         },
     };
 
-    strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid));
-    strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password));
+    strncpy((char *)wifi_config.sta.ssid, s.wifi_ssid, sizeof(wifi_config.sta.ssid));
+    strncpy((char *)wifi_config.sta.password, s.wifi_pass, sizeof(wifi_config.sta.password));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "WiFi STA mode started");
+    ESP_LOGI(TAG, "WiFi STA mode started, connecting to SSID: %s", s.wifi_ssid);
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                                            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
@@ -93,9 +137,9 @@ void wifi_init_sta(void) {
                                            pdMS_TO_TICKS(10000));
 
     if (bits & WIFI_CONNECTED_BIT) {
-        ESP_LOGI(TAG, "Connected to AP SSID:%s", WIFI_SSID);
+        ESP_LOGI(TAG, "Connected to AP SSID:%s", s.wifi_ssid);
     } else if (bits & WIFI_FAIL_BIT) {
-        ESP_LOGE(TAG, "Failed to connect to SSID:%s", WIFI_SSID);
+        ESP_LOGE(TAG, "Failed to connect to SSID:%s", s.wifi_ssid);
     } else {
         ESP_LOGE(TAG, "WiFi connection timeout");
     }

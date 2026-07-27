@@ -11,6 +11,12 @@
 #include "nvs_settings.h"
 #include "http_server.h"
 #include "esp_netif.h"
+#include "driver/gpio.h"
+
+// Kconfig defaults if not set
+#ifndef CONFIG_SETUP_BUTTON_GPIO
+#define CONFIG_SETUP_BUTTON_GPIO 39
+#endif
 
 static const char *TAG = "main";
 
@@ -530,46 +536,66 @@ void app_main(void) {
     // Initialize printer mutex
     printer_mutex = xSemaphoreCreateMutex();
 
-    // Initialize WiFi first
-    ESP_LOGI(TAG, "Initializing WiFi...");
-    wifi_init_sta();
+    // ── Decide mode: AP (setup) vs STA ─────────────────────────────
+    gpio_config_t btn_cfg = {
+        .pin_bit_mask = BIT64(CONFIG_SETUP_BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ONLY,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&btn_cfg);
+    vTaskDelay(pdMS_TO_TICKS(50));  // debounce
+    bool button_held = (gpio_get_level(CONFIG_SETUP_BUTTON_GPIO) == 0);  // active low
 
-    // Start HTTP configuration server
-    ESP_LOGI(TAG, "Starting HTTP server...");
-    http_server_start();
+    if (button_held || !settings.wifi_ssid[0]) {
+        // ── AP setup mode ──────────────────────────────────────────
+        ESP_LOGI(TAG, "Setup mode: %s",
+                 button_held ? "button held" : "no SSID configured");
+        wifi_init_ap();
+        http_server_start();
+        ESP_LOGI(TAG, "============================================");
+        ESP_LOGI(TAG, "  SETUP MODE — connect to AP: %s", CONFIG_AP_SSID);
+        ESP_LOGI(TAG, "  Web UI: http://192.168.4.1/");
+        ESP_LOGI(TAG, "============================================");
+    } else {
+        // ── Normal STA mode ────────────────────────────────────────
+        wifi_init_sta();
+        http_server_start();
 
-    // Connect to WiFi printer and query model info
-    if (wifi_printer_connect() == 0) {
-        on_wifi_printer_connected();
-    }
+        // Connect to WiFi printer and query model info
+        if (wifi_printer_connect() == 0) {
+            on_wifi_printer_connected();
+        }
 
-    // Initialize Bluetooth with Star OUI MAC
-    ESP_LOGI(TAG, "Initializing Bluetooth...");
-    bt_init_with_star_mac();
+        // Initialize Bluetooth with Star OUI MAC
+        ESP_LOGI(TAG, "Initializing Bluetooth...");
+        bt_init_with_star_mac();
 
-    // Start SPP server
-    ESP_LOGI(TAG, "Starting SPP server...");
-    bt_spp_start();
+        // Start SPP server
+        ESP_LOGI(TAG, "Starting SPP server...");
+        bt_spp_start();
 
-    // Start maintenance task
-    xTaskCreatePinnedToCore(maintenance_task, "maint", 4096, NULL, 2, NULL, 0);
+        // Start maintenance task
+        xTaskCreatePinnedToCore(maintenance_task, "maint", 4096, NULL, 2, NULL, 0);
 
-    // Start BT receive task
-    xTaskCreatePinnedToCore(bt_receive_task, "bt_rx", 4096, NULL, 3, NULL, 1);
+        // Start BT receive task
+        xTaskCreatePinnedToCore(bt_receive_task, "bt_rx", 4096, NULL, 3, NULL, 1);
 
-    ESP_LOGI(TAG, "============================================");
-    ESP_LOGI(TAG, "  READY - Pair from Android (NoInputNoOutput)");
-    ESP_LOGI(TAG, "  Printer name: %s", bt_get_printer_name());
-    ESP_LOGI(TAG, "============================================");
+        ESP_LOGI(TAG, "============================================");
+        ESP_LOGI(TAG, "  READY - Pair from Android (NoInputNoOutput)");
+        ESP_LOGI(TAG, "  Printer name: %s", bt_get_printer_name());
+        ESP_LOGI(TAG, "============================================");
 
-    // Print web config URL
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("STA");
-    if (netif) {
-        esp_netif_ip_info_t ip_info;
-        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
-            char ip_str[16];
-            snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&ip_info.ip));
-            ESP_LOGI(TAG, "Web config: http://%s/", ip_str);
+        // Print web config URL
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("STA");
+        if (netif) {
+            esp_netif_ip_info_t ip_info;
+            if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+                char ip_str[16];
+                snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&ip_info.ip));
+                ESP_LOGI(TAG, "Web config: http://%s/", ip_str);
+            }
         }
     }
 

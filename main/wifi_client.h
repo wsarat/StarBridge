@@ -9,6 +9,8 @@
 #define PRINTER_MAC_LEN     6
 
 void wifi_init_sta(void);
+void wifi_init_ap(void);
+bool wifi_is_setup_mode(void);
 esp_netif_t *wifi_get_sta_netif(void);
 
 int  wifi_printer_connect(void);

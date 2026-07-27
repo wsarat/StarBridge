@@ -1,21 +1,25 @@
-menu "WiFi Configuration"
+menu "StarBridge Setup Configuration"
 
-    config ESP_WIFI_SSID
-        string "WiFi SSID"
-        default "myssid"
+    config SETUP_BUTTON_GPIO
+        int "Setup button GPIO"
+        default 39
+        range 0 39
         help
-            WiFi SSID to connect to.
+            GPIO pin connected to the setup button, active low (press = GND).
+            GPIOs 34-39 are input-only (no internal pull) — use an external
+            10kΩ pull-up resistor to 3.3V.
 
-    config ESP_WIFI_PASSWORD
-        string "WiFi Password"
-        default "mypassword"
+    config AP_SSID
+        string "AP mode SSID"
+        default "StarBridge-Setup"
         help
-            WiFi password to use.
+            SSID broadcast in AP setup mode.
 
-    config ESP_WIFI_MAX_RETRY
-        int "Maximum retry attempts"
-        default 5
+    config AP_CHANNEL
+        int "AP mode Wi-Fi channel"
+        default 6
+        range 1 11
         help
-            Maximum number of WiFi connection retry attempts.
+            802.11b/g/n channel for the setup AP.
 
 endmenu

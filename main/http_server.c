@@ -12,6 +12,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "lwip/inet.h"
 
 #include "http_server.h"
@@ -231,12 +232,21 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     ESP_LOGI(TAG, "Settings updated: mac=%s ip=%s:%d",
              new.printer_mac_str, new.printer_ip, new.printer_port);
 
-    wifi_printer_close();
-    wifi_printer_connect();
-
     char resp[] = "{\"status\":\"ok\"}\n";
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, strlen(resp));
+
+    // In setup mode, reboot after saving so the ESP starts in STA mode
+    // (the response is already sent, browser will reconnect after reboot).
+    if (wifi_is_setup_mode() && new.wifi_ssid[0]) {
+        ESP_LOGW(TAG, "Setup mode — rebooting to connect WiFi in STA mode");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
+    } else {
+        wifi_printer_close();
+        wifi_printer_connect();
+    }
+
     return ESP_OK;
 }
 
@@ -245,6 +255,18 @@ static esp_err_t api_scan_post_handler(httpd_req_t *req) {
     char resp[] = "{\"status\":\"started\"}\n";
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, strlen(resp));
+    return ESP_OK;
+}
+
+static esp_err_t api_reset_post_handler(httpd_req_t *req) {
+    settings_reset(NULL);
+    wifi_printer_close();
+    ESP_LOGW(TAG, "Factory reset — rebooting");
+    char resp[] = "{\"status\":\"ok\",\"reboot\":true}\n";
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, strlen(resp));
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
     return ESP_OK;
 }
 
@@ -344,6 +366,9 @@ static const char s_index_html[] =
 "<div class='card'>"
 "<h2>Bridge Info</h2>"
 "<div id='bridgeInfo' style='font-size:.85rem;color:#555'></div>"
+"<div class='btn-group' style='margin-top:10px'>"
+"<button class='btn btn-warning' onclick='if(confirm(\"This will erase all settings and reboot.\"))resetSettings()'>Reset Settings</button>"
+"</div>"
 "</div>"
 
 "<script>"
@@ -375,6 +400,10 @@ static const char s_index_html[] =
 "else{st.className='status err';st.textContent='Error: '+(d.error||'unknown')}"
 "}"
 
+"async function resetSettings(){"
+"const d=await api('/api/reset',{method:'POST'});"
+"alert(d.reboot?'Rebooting...':'Error: '+(d.error||'unknown'));"
+"}"
 "async function startScan(){"
 "const btn=document.getElementById('scanBtn');"
 "const st=document.getElementById('scanStatus');"
@@ -464,6 +493,12 @@ static const httpd_uri_t uri_scan_get = {
     .handler = api_scan_get_handler,
 };
 
+static const httpd_uri_t uri_reset = {
+    .uri = "/api/reset",
+    .method = HTTP_POST,
+    .handler = api_reset_post_handler,
+};
+
 void http_server_start(void) {
     if (s_server) return;
 
@@ -472,7 +507,7 @@ void http_server_start(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 9;
     config.max_open_sockets = 4;
 
     if (httpd_start(&s_server, &config) != ESP_OK) {
@@ -485,6 +520,7 @@ void http_server_start(void) {
     httpd_register_uri_handler(s_server, &uri_settings_put);
     httpd_register_uri_handler(s_server, &uri_scan_post);
     httpd_register_uri_handler(s_server, &uri_scan_get);
+    httpd_register_uri_handler(s_server, &uri_reset);
 
     ESP_LOGI(TAG, "HTTP server started on port 80");
 }
