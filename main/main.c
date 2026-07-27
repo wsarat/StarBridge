@@ -8,6 +8,9 @@
 #include "nvs_flash.h"
 #include "bt_spp_server.h"
 #include "wifi_client.h"
+#include "nvs_settings.h"
+#include "http_server.h"
+#include "esp_netif.h"
 
 static const char *TAG = "main";
 
@@ -505,7 +508,6 @@ static void bt_receive_task(void *arg) {
 void app_main(void) {
     ESP_LOGI(TAG, "============================================");
     ESP_LOGI(TAG, "  Star TSP100IV BT-to-WiFi Bridge (ESP32)");
-    ESP_LOGI(TAG, "  WiFi printer: %s:%d", WIFI_PRINTER_IP, WIFI_PRINTER_PORT);
     ESP_LOGI(TAG, "============================================");
 
     // Initialize NVS
@@ -516,8 +518,14 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    // Initialize NVS model cache
+    // Initialize NVS settings and model cache
+    settings_init();
     nvs_model_init();
+
+    // Load and show settings
+    settings_t settings;
+    settings_load(&settings);
+    ESP_LOGI(TAG, "  WiFi printer: %s:%d", settings.printer_ip, settings.printer_port);
 
     // Initialize printer mutex
     printer_mutex = xSemaphoreCreateMutex();
@@ -525,6 +533,10 @@ void app_main(void) {
     // Initialize WiFi first
     ESP_LOGI(TAG, "Initializing WiFi...");
     wifi_init_sta();
+
+    // Start HTTP configuration server
+    ESP_LOGI(TAG, "Starting HTTP server...");
+    http_server_start();
 
     // Connect to WiFi printer and query model info
     if (wifi_printer_connect() == 0) {
@@ -549,6 +561,17 @@ void app_main(void) {
     ESP_LOGI(TAG, "  READY - Pair from Android (NoInputNoOutput)");
     ESP_LOGI(TAG, "  Printer name: %s", bt_get_printer_name());
     ESP_LOGI(TAG, "============================================");
+
+    // Print web config URL
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("STA");
+    if (netif) {
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+            char ip_str[16];
+            snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&ip_info.ip));
+            ESP_LOGI(TAG, "Web config: http://%s/", ip_str);
+        }
+    }
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));

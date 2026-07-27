@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "bt_spp_server.c" "wifi_client.c"
+    SRCS "main.c" "bt_spp_server.c" "wifi_client.c" "nvs_settings.c" "http_server.c"
     INCLUDE_DIRS "."
-    REQUIRES bt esp_wifi esp_netif nvs_flash efuse
+    REQUIRES bt esp_wifi esp_netif nvs_flash efuse esp_http_server
 )

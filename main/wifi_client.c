@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -10,25 +11,32 @@
 #include "lwip/err.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
-#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include "lwip/netif.h"
+#include "lwip/etharp.h"
 #include "wifi_client.h"
+#include "nvs_settings.h"
+#include <sys/poll.h>
+#include <sys/select.h>
+#include <stdbool.h>
 
 static const char *TAG = "wifi_client";
 
-// WiFi event group
 static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
-// WiFi credentials (set via menuconfig or NVS)
 #define WIFI_SSID      CONFIG_ESP_WIFI_SSID
 #define WIFI_PASS      CONFIG_ESP_WIFI_PASSWORD
 #define WIFI_MAX_RETRY CONFIG_ESP_WIFI_MAX_RETRY
 
-// TCP socket for printer
 static int printer_sock = -1;
+static esp_netif_t *s_sta_netif = NULL;
 
-// WiFi event handler
+esp_netif_t *wifi_get_sta_netif(void) {
+    return s_sta_netif;
+}
+
 static void event_handler(void* arg, esp_event_base_t event_base,
                           int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
@@ -51,7 +59,7 @@ void wifi_init_sta(void) {
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -70,7 +78,6 @@ void wifi_init_sta(void) {
         },
     };
 
-    // Set SSID and password from config
     strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid));
     strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password));
 
@@ -80,11 +87,9 @@ void wifi_init_sta(void) {
 
     ESP_LOGI(TAG, "WiFi STA mode started");
 
-    // Wait for connection
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                                            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                           pdFALSE,
-                                           pdFALSE,
+                                           pdFALSE, pdFALSE,
                                            pdMS_TO_TICKS(10000));
 
     if (bits & WIFI_CONNECTED_BIT) {
@@ -96,60 +101,288 @@ void wifi_init_sta(void) {
     }
 }
 
+// ── TCP connect to a given IP:port ──────────────────────────────────
+
+static int tcp_connect_to(const char *ip, uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *result;
+    int ret = getaddrinfo(ip, NULL, &hints, &result);
+    if (ret != 0 || result == NULL) {
+        close(fd);
+        return -1;
+    }
+
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = ((struct sockaddr_in *)result->ai_addr)->sin_addr.s_addr;
+    freeaddrinfo(result);
+
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (ret < 0) {
+        close(fd);
+        return -1;
+    }
+
+    int keepalive = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    return fd;
+}
+
+// ── Main connect (uses settings) ───────────────────────────────────
+
 int wifi_printer_connect(void) {
     if (printer_sock >= 0) {
         ESP_LOGW(TAG, "Already connected to printer");
         return 0;
     }
 
-    ESP_LOGI(TAG, "Connecting to printer at %s:%d", WIFI_PRINTER_IP, WIFI_PRINTER_PORT);
+    settings_t s;
+    settings_load(&s);
 
-    struct sockaddr_in addr;
-    printer_sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (printer_sock < 0) {
-        ESP_LOGE(TAG, "Failed to create socket: errno %d", errno);
-        return -1;
+    // 1. Try cached IP first
+    if (s.printer_ip[0]) {
+        ESP_LOGI(TAG, "Trying cached IP %s:%d", s.printer_ip, s.printer_port);
+        int fd = tcp_connect_to(s.printer_ip, s.printer_port);
+        if (fd >= 0) {
+            printer_sock = fd;
+            ESP_LOGI(TAG, "Connected via cached IP %s:%d", s.printer_ip, s.printer_port);
+            return 0;
+        }
+        ESP_LOGW(TAG, "Cached IP %s failed", s.printer_ip);
     }
 
-    // DNS lookup
-    struct addrinfo hints = {
-        .ai_family = AF_INET,
-        .ai_socktype = SOCK_STREAM,
-    };
-    struct addrinfo *result;
-    int ret = getaddrinfo(WIFI_PRINTER_IP, NULL, &hints, &result);
-    if (ret != 0 || result == NULL) {
-        ESP_LOGE(TAG, "DNS lookup failed for %s", WIFI_PRINTER_IP);
-        close(printer_sock);
-        printer_sock = -1;
-        return -1;
+    // 2. If we have a MAC, scan for it
+    if (s.printer_mac[0] || s.printer_mac[1] || s.printer_mac[2]) {
+        ESP_LOGI(TAG, "Scanning for printer MAC %s...", s.printer_mac_str);
+        char found_ip[16] = {0};
+        if (wifi_printer_find_by_mac(s.printer_mac, found_ip, sizeof(found_ip)) == 0) {
+            int fd = tcp_connect_to(found_ip, s.printer_port);
+            if (fd >= 0) {
+                printer_sock = fd;
+                // Update cached IP in settings
+                strncpy(s.printer_ip, found_ip, sizeof(s.printer_ip) - 1);
+                s.printer_ip[sizeof(s.printer_ip) - 1] = 0;
+                settings_save(&s);
+                ESP_LOGI(TAG, "Connected via MAC scan %s:%d", found_ip, s.printer_port);
+                return 0;
+            }
+        }
     }
 
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(WIFI_PRINTER_PORT);
-    addr.sin_addr.s_addr = ((struct sockaddr_in *)result->ai_addr)->sin_addr.s_addr;
-    freeaddrinfo(result);
-
-    // Set timeout
-    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-    setsockopt(printer_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    ret = connect(printer_sock, (struct sockaddr *)&addr, sizeof(addr));
-    if (ret < 0) {
-        ESP_LOGE(TAG, "Failed to connect to printer: errno %d", errno);
-        close(printer_sock);
-        printer_sock = -1;
-        return -1;
-    }
-
-    // Enable keepalive
-    int keepalive = 1;
-    setsockopt(printer_sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
-
-    ESP_LOGI(TAG, "Connected to printer");
-    return 0;
+    ESP_LOGE(TAG, "Could not connect to printer");
+    return -1;
 }
+
+// ── LAN scan for printers ──────────────────────────────────────────
+// Scans subnet for open port 9100 using non-blocking connect +
+// polling SO_ERROR + getpeername for reliable completion detection.
+
+int wifi_printer_scan(uint32_t base_ip, uint32_t netmask,
+                      char results[][16], uint8_t macs[][PRINTER_MAC_LEN],
+                      int max_results) {
+    uint32_t network = base_ip & netmask;
+    uint32_t broadcast = network | ~netmask;
+    int count = 0;
+
+    // Log network as dotted decimal using lwIP's memory-byte method
+    // lwIP on ESP32 stores addresses in HOST byte order; ip4addr_ntoa_r reads memory bytes directly
+    uint8_t *netb = (uint8_t *)&network;
+    ESP_LOGI(TAG, "Scanning subnet: %u.%u.%u.%u/24",
+             netb[0], netb[1], netb[2], netb[3]);
+
+#define SCAN_BATCH 8
+
+    for (uint32_t host_start = 1; host_start < 255 && count < max_results; host_start += SCAN_BATCH) {
+        struct {
+            int fd;
+            uint32_t ip;
+            char ip_str[16];
+        } batch[SCAN_BATCH];
+        int nbatch = 0;
+
+        for (uint32_t i = 0; i < SCAN_BATCH && (host_start + i) < 255; i++) {
+            if (i > 0) vTaskDelay(pdMS_TO_TICKS(50));
+            uint32_t host = host_start + i;
+            // In host byte order on LE, host portion occupies the MSB side
+            uint32_t candidate = network | (host << 24);
+            if (candidate == base_ip || candidate == broadcast) continue;
+
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) continue;
+
+            int flags = fcntl(fd, F_GETFL, 0);
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+            struct sockaddr_in dst;
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(9100);
+            dst.sin_addr.s_addr = candidate;
+
+            connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+
+            batch[nbatch].fd = fd;
+            batch[nbatch].ip = candidate;
+            uint8_t *b = (uint8_t *)&candidate;
+            snprintf(batch[nbatch].ip_str, 16, "%u.%u.%u.%u",
+                     b[0], b[1], b[2], b[3]);
+            nbatch++;
+        }
+
+        if (nbatch == 0) continue;
+
+        // Poll all sockets in one select() call every 100ms for up to 400ms.
+        for (int pol = 0; pol < 4; pol++) {
+            vTaskDelay(pol > 0 ? pdMS_TO_TICKS(100) : 0);
+            fd_set writefds;
+            FD_ZERO(&writefds);
+            int maxfd = 0;
+            for (int i = 0; i < nbatch; i++) {
+                if (batch[i].fd >= 0) {
+                    FD_SET(batch[i].fd, &writefds);
+                    if (batch[i].fd > maxfd) maxfd = batch[i].fd;
+                }
+            }
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+            if (select(maxfd + 1, NULL, &writefds, NULL, &tv) <= 0) continue;
+            for (int i = 0; i < nbatch; i++) {
+                if (batch[i].fd < 0 || !FD_ISSET(batch[i].fd, &writefds)) continue;
+                // select says writable — check MAC and close immediately
+                uint8_t found_mac[PRINTER_MAC_LEN];
+                memset(found_mac, 0, PRINTER_MAC_LEN);
+                struct netif *ni = netif_default;
+                if (ni) {
+                    ip4_addr_t ip4;
+                    ip4.addr = batch[i].ip;
+                    struct eth_addr *eth_ret = NULL;
+                    const ip4_addr_t *ip_ret;
+                    if (etharp_find_addr(ni, &ip4, &eth_ret, &ip_ret) >= 0 && eth_ret) {
+                        memcpy(found_mac, eth_ret->addr, PRINTER_MAC_LEN);
+                    }
+                }
+                // Only accept Star OUI (00:11:62)
+                static const uint8_t STAR_OUI[3] = {0x00, 0x11, 0x62};
+                if (memcmp(found_mac, STAR_OUI, 3) != 0) {
+                    ESP_LOGI(TAG, "Scanned %s — skip (MAC not Star: %02X:%02X:%02X...)",
+                             batch[i].ip_str, found_mac[0], found_mac[1], found_mac[2]);
+                } else {
+                    ESP_LOGI(TAG, "Scan FOUND printer at %s", batch[i].ip_str);
+                    strncpy(results[count], batch[i].ip_str, 15);
+                    results[count][15] = 0;
+                    if (macs) {
+                        memcpy(macs[count], found_mac, PRINTER_MAC_LEN);
+                    }
+                    count++;
+                }
+                close(batch[i].fd);
+                batch[i].fd = -1;
+            }
+            if (count >= max_results) break;
+        }
+
+        for (int i = 0; i < nbatch; i++) {
+            if (batch[i].fd >= 0) close(batch[i].fd);
+        }
+        if (count >= max_results) break;
+    }
+
+    ESP_LOGI(TAG, "Scan finished: %d printers found", count);
+
+    // Close any stale printer socket from before the scan
+    wifi_printer_close();
+
+    return count;
+#undef SCAN_BATCH
+}
+
+// ── Find printer by MAC ───────────────────────────────────────────
+
+int wifi_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len) {
+    if (!mac || !ip_out) return -1;
+
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("STA");
+    if (!netif) return -1;
+
+    esp_netif_ip_info_t ip_info;
+    if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK) return -1;
+
+    uint32_t base = ip_info.ip.addr;
+    uint32_t netmask = ip_info.netmask.addr;
+    uint32_t network = base & netmask;
+    uint32_t broadcast = network | ~netmask;
+
+    for (uint32_t host = 1; host < 255; host++) {
+        uint32_t candidate = network | (host << 24);
+        if (candidate == base || candidate == broadcast) continue;
+
+        // First check ARP cache — fast path
+        struct netif *lwip_netif = netif_default;
+        if (lwip_netif) {
+            ip4_addr_t ip4;
+            ip4.addr = candidate;
+            struct eth_addr *eth_ret = NULL;
+            const ip4_addr_t *ip_ret;
+            if (etharp_find_addr(lwip_netif, &ip4, &eth_ret, &ip_ret) >= 0 && eth_ret) {
+                if (memcmp(eth_ret->addr, mac, PRINTER_MAC_LEN) == 0) {
+                    struct in_addr a = { .s_addr = candidate };
+                    const char *s = inet_ntoa(a);
+                    strncpy(ip_out, s, ip_len - 1);
+                    ip_out[ip_len - 1] = 0;
+                    ESP_LOGI(TAG, "Found printer MAC in ARP at %s", ip_out);
+                    return 0;
+                }
+            }
+        }
+
+        // Try TCP connect to force ARP resolution
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        struct sockaddr_in dst;
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(9100);
+        dst.sin_addr.s_addr = candidate;
+
+        connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pret = poll(&pfd, 1, 100);
+
+        if (pret > 0 && (pfd.revents & POLLOUT)) {
+            // Connected — check ARP again
+            if (lwip_netif) {
+                ip4_addr_t ip4;
+                ip4.addr = candidate;
+                struct eth_addr *eth_ret = NULL;
+                const ip4_addr_t *ip_ret;
+                if (etharp_find_addr(lwip_netif, &ip4, &eth_ret, &ip_ret) >= 0 && eth_ret) {
+                    if (memcmp(eth_ret->addr, mac, PRINTER_MAC_LEN) == 0) {
+                        close(fd);
+                        struct in_addr a = { .s_addr = candidate };
+                        const char *s = inet_ntoa(a);
+                        strncpy(ip_out, s, ip_len - 1);
+                        ip_out[ip_len - 1] = 0;
+                        ESP_LOGI(TAG, "Found printer MAC via TCP at %s", ip_out);
+                        return 0;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+
+    ESP_LOGW(TAG, "Printer MAC not found on network");
+    return -1;
+}
+
+// ── Send / Read / Close / Drain ──────────────────────────────────
 
 int wifi_printer_send(const uint8_t *data, uint16_t len) {
     if (printer_sock < 0) {
@@ -179,13 +412,11 @@ int wifi_printer_read(uint8_t *buf, uint16_t bufsize) {
         return -1;
     }
 
-    // Short timeout so we don't block the bridge
     struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     int ret = recv(printer_sock, buf, bufsize, 0);
     if (ret < 0) {
-        // EAGAIN/EWOULDBLOCK means no response within timeout - that's OK
         return 0;
     }
     if (ret == 0) {
@@ -221,7 +452,8 @@ bool wifi_printer_is_connected(void) {
     return printer_sock >= 0;
 }
 
-// Cached model info from WiFi printer
+// ── Model info query / cache ─────────────────────────────────────
+
 static uint8_t cached_model_info[MODEL_INFO_MAX_SIZE];
 static uint16_t cached_model_info_len = 0;
 
@@ -231,7 +463,6 @@ int wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
         return -1;
     }
 
-    // ESC # * 0A 00 — request model/firmware info
     const uint8_t cmd[] = {0x1B, 0x23, 0x2A, 0x0A, 0x00};
     int sent = wifi_printer_send(cmd, sizeof(cmd));
     if (sent < 0) {
@@ -239,13 +470,11 @@ int wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
         return -1;
     }
 
-    // Read response with generous timeout
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     int n = recv(printer_sock, buf, bufsize, 0);
 
-    // Restore normal timeout
     struct timeval tv_normal = { .tv_sec = 0, .tv_usec = 200000 };
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_normal, sizeof(tv_normal));
 
@@ -260,7 +489,6 @@ int wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
 
     ESP_LOGI(TAG, "Got model info from printer: %d bytes", n);
 
-    // Cache it
     if (n <= MODEL_INFO_MAX_SIZE) {
         memcpy(cached_model_info, buf, n);
         cached_model_info_len = n;

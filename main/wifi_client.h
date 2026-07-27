@@ -3,41 +3,31 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "esp_netif.h"
 
-// WiFi printer configuration
-#define WIFI_PRINTER_IP   "192.168.7.232"
-#define WIFI_PRINTER_PORT 9100
-
-// Max model info response size
 #define MODEL_INFO_MAX_SIZE 64
+#define PRINTER_MAC_LEN     6
 
-// Initialize WiFi in station mode
 void wifi_init_sta(void);
+esp_netif_t *wifi_get_sta_netif(void);
 
-// Connect to WiFi printer via TCP
-int wifi_printer_connect(void);
-
-// Send data to WiFi printer
-int wifi_printer_send(const uint8_t *data, uint16_t len);
-
-// Read data from WiFi printer
-int wifi_printer_read(uint8_t *buf, uint16_t bufsize);
-
-// Drain any pending data in the socket receive buffer (short timeout)
+int  wifi_printer_connect(void);
+int  wifi_printer_send(const uint8_t *data, uint16_t len);
+int  wifi_printer_read(uint8_t *buf, uint16_t bufsize);
 void wifi_printer_drain(void);
-
-// Close WiFi printer connection
 void wifi_printer_close(void);
-
-// Check if WiFi printer is connected
 bool wifi_printer_is_connected(void);
 
-// Query model info from WiFi printer (sends ESC # * 0A 00, reads response)
-// Returns length of response, or -1 on error
-int wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize);
-
-// Get cached model info from last WiFi printer query
-// Returns pointer to cached data and sets len to cached length, or NULL if not cached
+int  wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize);
 const uint8_t *wifi_printer_get_cached_model_info(uint16_t *len);
 
-#endif // WIFI_CLIENT_H
+// Scan subnet for printers on port 9100, returns count (max results)
+// For each found printer, fills ip, mac (from ARP cache)
+int  wifi_printer_scan(uint32_t base_ip, uint32_t netmask,
+                       char results[][16], uint8_t macs[][PRINTER_MAC_LEN],
+                       int max_results);
+
+// Find a printer by MAC, returns 0 and fills ip if found
+int  wifi_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len);
+
+#endif
