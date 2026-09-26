@@ -182,6 +182,24 @@ static int tcp_connect_to(const char *ip, uint16_t port) {
 
 // ── Main connect (uses settings) ───────────────────────────────────
 
+static bool ip_on_current_subnet(const char *ip_str, uint32_t base, uint32_t netmask) {
+    struct in_addr a;
+    if (inet_aton(ip_str, &a) == 0) return false;
+    return (a.s_addr & netmask) == (base & netmask);
+}
+
+static int connect_and_remember(const char *ip, settings_t *s) {
+    int fd = tcp_connect_to(ip, s->printer_port);
+    if (fd < 0) return -1;
+    printer_sock = fd;
+    if (strcmp(s->printer_ip, ip) != 0) {
+        strncpy(s->printer_ip, ip, sizeof(s->printer_ip) - 1);
+        s->printer_ip[sizeof(s->printer_ip) - 1] = 0;
+        settings_save(s);
+    }
+    return 0;
+}
+
 int wifi_printer_connect(void) {
     if (printer_sock >= 0) {
         ESP_LOGW(TAG, "Already connected to printer");
@@ -191,16 +209,35 @@ int wifi_printer_connect(void) {
     settings_t s;
     settings_load(&s);
 
-    // 1. Try cached IP first
-    if (s.printer_ip[0]) {
-        ESP_LOGI(TAG, "Trying cached IP %s:%d", s.printer_ip, s.printer_port);
-        int fd = tcp_connect_to(s.printer_ip, s.printer_port);
-        if (fd >= 0) {
-            printer_sock = fd;
-            ESP_LOGI(TAG, "Connected via cached IP %s:%d", s.printer_ip, s.printer_port);
-            return 0;
+    // Current DHCP-assigned STA address
+    uint32_t base = 0, netmask = 0;
+    if (s_sta_netif) {
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(s_sta_netif, &ip_info) == ESP_OK &&
+            ip_info.ip.addr != 0) {
+            base = ip_info.ip.addr;
+            netmask = ip_info.netmask.addr;
         }
-        ESP_LOGW(TAG, "Cached IP %s failed", s.printer_ip);
+    }
+
+    // 1. Try cached IP — only if it is on the current subnet (DHCP network)
+    bool cached_on_subnet = s.printer_ip[0] &&
+                            base != 0 &&
+                            ip_on_current_subnet(s.printer_ip, base, netmask);
+
+    if (s.printer_ip[0]) {
+        if (base != 0 && !cached_on_subnet) {
+            ESP_LOGW(TAG, "Cached IP %s not on current subnet, skipping",
+                     s.printer_ip);
+        } else {
+            ESP_LOGI(TAG, "Trying cached IP %s:%d", s.printer_ip, s.printer_port);
+            if (connect_and_remember(s.printer_ip, &s) == 0) {
+                ESP_LOGI(TAG, "Connected via cached IP %s:%d",
+                         s.printer_ip, s.printer_port);
+                return 0;
+            }
+            ESP_LOGW(TAG, "Cached IP %s failed", s.printer_ip);
+        }
     }
 
     // 2. If we have a MAC, scan for it
@@ -208,14 +245,28 @@ int wifi_printer_connect(void) {
         ESP_LOGI(TAG, "Scanning for printer MAC %s...", s.printer_mac_str);
         char found_ip[16] = {0};
         if (wifi_printer_find_by_mac(s.printer_mac, found_ip, sizeof(found_ip)) == 0) {
-            int fd = tcp_connect_to(found_ip, s.printer_port);
-            if (fd >= 0) {
-                printer_sock = fd;
-                // Update cached IP in settings
-                strncpy(s.printer_ip, found_ip, sizeof(s.printer_ip) - 1);
-                s.printer_ip[sizeof(s.printer_ip) - 1] = 0;
-                settings_save(&s);
+            if (connect_and_remember(found_ip, &s) == 0) {
                 ESP_LOGI(TAG, "Connected via MAC scan %s:%d", found_ip, s.printer_port);
+                return 0;
+            }
+        }
+    } else if (base != 0 && netmask != 0) {
+        // 3. No MAC — scan current DHCP subnet for Star printers on port 9100
+        char found[4][16];
+        uint8_t found_macs[4][PRINTER_MAC_LEN];
+        ESP_LOGI(TAG, "No MAC saved — scanning DHCP subnet for printer...");
+        int n = wifi_printer_scan(base, netmask, found, found_macs, 4);
+        for (int i = 0; i < n; i++) {
+            if (connect_and_remember(found[i], &s) == 0) {
+                // Remember MAC too so future connects are fast
+                if (memcmp(s.printer_mac, found_macs[i], PRINTER_MAC_LEN) != 0) {
+                    memcpy(s.printer_mac, found_macs[i], PRINTER_MAC_LEN);
+                    settings_mac_to_str(s.printer_mac, s.printer_mac_str,
+                                        sizeof(s.printer_mac_str));
+                    settings_save(&s);
+                }
+                ESP_LOGI(TAG, "Connected via subnet scan %s:%d",
+                         found[i], s.printer_port);
                 return 0;
             }
         }

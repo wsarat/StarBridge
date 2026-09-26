@@ -13,6 +13,26 @@ ESP32 Bluetooth-to-WiFi bridge that emulates a Star TSP100IV printer over Blueto
 - Setup AP mode: press button G39 at boot (or leave no SSID configured) to enter AP mode at `192.168.4.1` for first-time WiFi configuration
 - Factory reset button in web UI (Bridge Info card)
 
+## Workarounds
+
+### Bluetooth Class of Device is overwritten by SPP init (Android printer recognition)
+
+**Symptom:** The bridge pairs fine over Bluetooth, but Android (e.g. a DoorDash tablet) does not list it as a *printer* during a Bluetooth scan — it shows up as a generic/unclassified device instead.
+
+**Cause:** To be listed as a Bluetooth printer, the device must advertise Class of Device (CoD) `0x040680` (Imaging major + Printer minor = Android's `BluetoothClass.Device.PRINTER`, `0x0680`, plus the Rendering service bit). The problem is a known ESP-IDF issue ([espressif/esp-idf#13286](https://github.com/espressif/esp-idf/issues/13286), [#10113](https://github.com/espressif/esp-idf/issues/10113)): calling `esp_spp_init()` / `esp_spp_enhanced_init()` runs `bta_jv_enable()` internally, which **overwrites the major/minor CoD back to `0x1F00` (unclassified)**. So setting the CoD once during Bluetooth init — before SPP is started — gets silently reverted, and Android receives `0x1F00` in the inquiry response.
+
+**Workaround (in `main/bt_spp_server.c`):** Re-apply the printer CoD *after* the SPP stack finishes initializing, not just at init time:
+
+- Call `set_printer_cod()` again in the `ESP_SPP_INIT_EVT` callback (right after `bta_jv_enable()` has run).
+- Call it again in the `ESP_SPP_START_EVT` callback (bta_av registration can clobber it too), then re-announce discoverability with `esp_bt_gap_set_scan_mode()`.
+
+With this, `esp_bt_gap_get_cod()` reads back `service=32 major=6 minor=0x20` and Android lists the device as a Bluetooth printer.
+
+Related requirements for Android to recognize it as a Star printer:
+
+- Star Micronics MAC OUI `00:11:62` (set via `esp_base_mac_addr_set()` at boot) — the StarPRNT SDK used by e.g. DoorDash only accepts these OUIs.
+- Device name matching `TSP100IV-XXXXX`.
+
 ## Roadmap
 
 ### Phase 1 — Generic Receipt Printer Support

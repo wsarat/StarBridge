@@ -72,11 +72,45 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     }
 }
 
+// Set printer Class of Device (0x040680).
+// NOTE: esp_spp_enhanced_init() runs bta_jv_enable() which OVERWRITES the
+// major/minor CoD to 0x1F00 (unclassified) — see espressif/esp-idf#13286.
+// So this must be called AFTER ESP_SPP_INIT_EVT / SPP start, not just at init.
+static void set_printer_cod(void) {
+    //   service  = Rendering (0x20)
+    //   major    = Imaging   (6)
+    //   minor    = Printer   (0x20)  -> device class 0x0680
+    // Android matches BluetoothClass.Device.PRINTER (1664 = 0x0680).
+    esp_bt_cod_t cod = {0};
+    cod.minor = 0x20;
+    cod.major = ESP_BT_COD_MAJOR_DEV_IMAGING;
+    cod.service = ESP_BT_COD_SRVC_RENDERING;
+    esp_err_t ret = esp_bt_gap_set_cod(cod, ESP_BT_SET_COD_ALL);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Set COD failed: %d", ret);
+    }
+
+    esp_bt_cod_t cur_cod = {0};
+    if (esp_bt_gap_get_cod(&cur_cod) == ESP_OK) {
+        ESP_LOGI(TAG, "Active COD: service=%d major=%d minor=0x%02X",
+                 cur_cod.service, cur_cod.major, cur_cod.minor);
+    }
+}
+
 // SPP callback
 static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
     switch (event) {
     case ESP_SPP_INIT_EVT:
         ESP_LOGI(TAG, "SPP initialized");
+        // SPP stack init overwrote CoD — restore printer class now
+        set_printer_cod();
+        break;
+
+    case ESP_SPP_START_EVT:
+        ESP_LOGI(TAG, "SPP server started");
+        // bta_av registration can overwrite CoD again — restore + re-announce
+        set_printer_cod();
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
         break;
 
     case ESP_SPP_DISCOVERY_COMP_EVT:
@@ -181,13 +215,26 @@ void bt_init_with_star_mac(void) {
     ESP_ERROR_CHECK(esp_bt_gap_set_device_name(printer_name));
     ESP_LOGI(TAG, "Device name: %s", printer_name);
 
-    // Set Class of Device (Imaging/Printer: 0x040680)
+    // Set Class of Device = 0x040680
+    //   service  = Rendering (0x20)
+    //   major    = Imaging   (6)
+    //   minor    = Printer   (0x20)  -> device class 0x0680
+    // Android matches BluetoothClass.Device.PRINTER (0x0680) on major+minor,
+    // so the imaging Printer minor class (0x20) is required to be listed
+    // as a Bluetooth printer. ESP_BT_SET_COD_ALL also writes service bits.
     esp_bt_cod_t cod = {0};
-    cod.minor = 0;                                // Minor device class
-    cod.major = ESP_BT_COD_MAJOR_DEV_IMAGING;     // Major device class: Imaging (6)
-    cod.service = ESP_BT_COD_SRVC_RENDERING;      // Service class: Rendering (0x20)
-    esp_err_t ret = esp_bt_gap_set_cod(cod, ESP_BT_SET_COD_MAJOR_MINOR);
+    cod.minor = 0x20;                                // Imaging minor: Printer
+    cod.major = ESP_BT_COD_MAJOR_DEV_IMAGING;        // Major device class: Imaging (6)
+    cod.service = ESP_BT_COD_SRVC_RENDERING;         // Service class: Rendering (0x20)
+    esp_err_t ret = esp_bt_gap_set_cod(cod, ESP_BT_SET_COD_ALL);
     ESP_LOGI(TAG, "Set COD result: %d", ret);
+
+    // Verify what the controller actually reports
+    esp_bt_cod_t cur_cod = {0};
+    if (esp_bt_gap_get_cod(&cur_cod) == ESP_OK) {
+        ESP_LOGI(TAG, "Active COD: service=%d major=%d minor=0x%02X",
+                 cur_cod.service, cur_cod.major, cur_cod.minor);
+    }
 
     // Register GAP callback
     ESP_ERROR_CHECK(esp_bt_gap_register_callback(bt_gap_cb));
