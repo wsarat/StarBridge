@@ -668,7 +668,16 @@ bool network_printer_is_available(void) {
     close(fd);
 
     bool ok = (n >= 0);  // got something, or connection refused but alive
-    ESP_LOGI(TAG, "Network printer probe: %s (n=%d)", ok ? "alive" : "unreachable", n);
+    if (ok && n >= 1) {
+        // DLE EOT n=1 returns a single byte: 0xx1xx10b (spec)
+        // Bit 3 (0x08) = offline — Star SDK sets this bit when printer is offline.
+        // We distinguish "printer alive but offline" from "no printer at all".
+        bool offline = (resp[0] & 0x08) != 0;
+        ESP_LOGI(TAG, "Network printer probe: n=%d offline_bit=%s (alive)",
+                 n, offline ? "yes" : "no");
+    } else {
+        ESP_LOGI(TAG, "Network printer probe: %s (n=%d)", ok ? "alive" : "unreachable", n);
+    }
     return ok;
 }
 

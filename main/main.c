@@ -416,6 +416,37 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
         return 3;
     }
 
+    // DLE ENQ (10 05 n) — error recovery (auto-cutter only).
+    // Star printers do not send a response; the SDK just needs to get past
+    // this command.  Forward to printer so it can recover from a cutter error
+    // or reset (n=2), then return 3 to consume the full 3 bytes.
+    if (len >= 3 && data[0] == 0x10 && data[1] == 0x05) {
+        ESP_LOGI(TAG, "Local: DLE ENQ %02X (error recovery) — forwarding", data[2]);
+        return -3;  // forward 3 bytes to WiFi printer
+    }
+
+    // DLE DC4 (10 18 n) — paper-end / error cause (serial interface).
+    // Forward to printer for unknown types; n=1,2 answered by ASB query.
+    if (len >= 3 && data[0] == 0x10 && data[1] == 0x18) {
+        uint8_t n = data[2];
+        if (n == 0x01 || n == 0x02) {
+            ESP_LOGI(TAG, "Local: DLE DC4 %02X → query printer ASB", n);
+            query_printer_asb();
+            return 3;
+        }
+        ESP_LOGI(TAG, "Local: DLE DC4 %02X (unknown) — forwarding", n);
+        return -3;  // forward to printer, consume 3 bytes
+    }
+
+    // GS r (1B 17 n) — printer status for serial interfaces.
+    // TSP143 Ethernet does not use this, but Star SDK may send it.  Forward
+    // to the network printer (which ignores it on Ethernet) and consume N bytes.
+    if (len >= 3 && data[0] == 0x1B && data[1] == 0x17) {
+        uint8_t n = data[2];
+        ESP_LOGI(TAG, "Local: GS r (1B 17) n=%d — forwarding", n);
+        return -(int)(3 + n);  // 3 header bytes + variable parameter bytes (n)
+    }
+
     // ESC @ (1B 40) — initialize printer (forward to WiFi)
     if (len >= 2 && data[0] == 0x1B && data[1] == 0x40) {
         ESP_LOGI(TAG, "Forwarding: ESC @ (initialize)");
