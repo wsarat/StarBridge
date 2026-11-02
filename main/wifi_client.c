@@ -44,6 +44,10 @@ static esp_netif_t *s_sta_netif = NULL;
 static bool s_setup_mode = false;
 static bool s_common_inited = false;
 
+/* Forward declarations for session idle-tracking (defined further down). */
+void network_printer_touch(void);
+bool network_printer_session_idle_expired(void);
+
 esp_netif_t *wifi_get_sta_netif(void) {
     return s_sta_netif;
 }
@@ -192,6 +196,7 @@ static int connect_and_remember(const char *ip, settings_t *s) {
     int fd = tcp_connect_to(ip, s->printer_port);
     if (fd < 0) return -1;
     printer_sock = fd;
+    network_printer_touch();   // start the idle timer for this session
     if (strcmp(s->printer_ip, ip) != 0) {
         strncpy(s->printer_ip, ip, sizeof(s->printer_ip) - 1);
         s->printer_ip[sizeof(s->printer_ip) - 1] = 0;
@@ -200,7 +205,7 @@ static int connect_and_remember(const char *ip, settings_t *s) {
     return 0;
 }
 
-int wifi_printer_connect(void) {
+int network_printer_connect(void) {
     if (printer_sock >= 0) {
         ESP_LOGW(TAG, "Already connected to printer");
         return 0;
@@ -244,7 +249,7 @@ int wifi_printer_connect(void) {
     if (s.printer_mac[0] || s.printer_mac[1] || s.printer_mac[2]) {
         ESP_LOGI(TAG, "Scanning for printer MAC %s...", s.printer_mac_str);
         char found_ip[16] = {0};
-        if (wifi_printer_find_by_mac(s.printer_mac, found_ip, sizeof(found_ip)) == 0) {
+        if (network_printer_find_by_mac(s.printer_mac, found_ip, sizeof(found_ip)) == 0) {
             if (connect_and_remember(found_ip, &s) == 0) {
                 ESP_LOGI(TAG, "Connected via MAC scan %s:%d", found_ip, s.printer_port);
                 return 0;
@@ -255,7 +260,7 @@ int wifi_printer_connect(void) {
         char found[4][16];
         uint8_t found_macs[4][PRINTER_MAC_LEN];
         ESP_LOGI(TAG, "No MAC saved — scanning DHCP subnet for printer...");
-        int n = wifi_printer_scan(base, netmask, found, found_macs, 4);
+        int n = network_printer_scan(base, netmask, found, found_macs, 4);
         for (int i = 0; i < n; i++) {
             if (connect_and_remember(found[i], &s) == 0) {
                 // Remember MAC too so future connects are fast
@@ -280,9 +285,9 @@ int wifi_printer_connect(void) {
 // Scans subnet for open port 9100 using non-blocking connect +
 // polling SO_ERROR + getpeername for reliable completion detection.
 
-int wifi_printer_scan(uint32_t base_ip, uint32_t netmask,
-                      char results[][16], uint8_t macs[][PRINTER_MAC_LEN],
-                      int max_results) {
+int network_printer_scan(uint32_t base_ip, uint32_t netmask,
+                         char results[][16], uint8_t macs[][PRINTER_MAC_LEN],
+                         int max_results) {
     uint32_t network = base_ip & netmask;
     uint32_t broadcast = network | ~netmask;
     int count = 0;
@@ -391,7 +396,7 @@ int wifi_printer_scan(uint32_t base_ip, uint32_t netmask,
     ESP_LOGI(TAG, "Scan finished: %d printers found", count);
 
     // Close any stale printer socket from before the scan
-    wifi_printer_close();
+    network_printer_close();
 
     return count;
 #undef SCAN_BATCH
@@ -399,7 +404,7 @@ int wifi_printer_scan(uint32_t base_ip, uint32_t netmask,
 
 // ── Find printer by MAC ───────────────────────────────────────────
 
-int wifi_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len) {
+int network_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len) {
     if (!mac || !ip_out) return -1;
 
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("STA");
@@ -479,7 +484,7 @@ int wifi_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len) {
 
 // ── Send / Read / Close / Drain ──────────────────────────────────
 
-int wifi_printer_send(const uint8_t *data, uint16_t len) {
+int network_printer_send(const uint8_t *data, uint16_t len) {
     if (printer_sock < 0) {
         ESP_LOGW(TAG, "Not connected to printer");
         return -1;
@@ -497,11 +502,12 @@ int wifi_printer_send(const uint8_t *data, uint16_t len) {
         sent += ret;
     }
 
-    ESP_LOGI(TAG, "WiFi sent %d bytes to printer", sent);
+    network_printer_touch();   // keep the idle reaper from closing mid-job
+    ESP_LOGI(TAG, "Sent %d bytes to printer", sent);
     return sent;
 }
 
-int wifi_printer_read(uint8_t *buf, uint16_t bufsize) {
+int network_printer_read(uint8_t *buf, uint16_t bufsize) {
     if (printer_sock < 0) {
         ESP_LOGW(TAG, "Not connected to printer");
         return -1;
@@ -521,11 +527,11 @@ int wifi_printer_read(uint8_t *buf, uint16_t bufsize) {
         return 0;
     }
 
-    ESP_LOGI(TAG, "WiFi read %d bytes", ret);
+    ESP_LOGI(TAG, "Read %d bytes from printer", ret);
     return ret;
 }
 
-void wifi_printer_drain(void) {
+void network_printer_drain(void) {
     if (printer_sock < 0) return;
     uint8_t drain_buf[64];
     struct timeval tv = { .tv_sec = 0, .tv_usec = 10000 };
@@ -535,7 +541,7 @@ void wifi_printer_drain(void) {
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_normal, sizeof(tv_normal));
 }
 
-void wifi_printer_close(void) {
+void network_printer_close(void) {
     if (printer_sock >= 0) {
         close(printer_sock);
         printer_sock = -1;
@@ -543,8 +549,127 @@ void wifi_printer_close(void) {
     }
 }
 
-bool wifi_printer_is_connected(void) {
+bool network_printer_is_connected(void) {
     return printer_sock >= 0;
+}
+
+/* ── Session idle tracking ────────────────────────────────────────── *
+ * A print job is forwarded as many small chunks.  We must NOT close the
+ * TCP socket between chunks (that would reconnect per fragment and let a
+ * status query interleave mid-job).  Instead the session stays open while
+ * traffic keeps arriving, and is reaped by an idle timer.
+ * NETWORK_PRINTER_IDLE_TIMEOUT_MS lives in wifi_client.h.
+ */
+
+static TickType_t s_last_activity = 0;
+
+// Reset the idle timer — call after any successful send on the session.
+void network_printer_touch(void) {
+    s_last_activity = xTaskGetTickCount();
+}
+
+// True when an open session has seen no traffic for longer than the timeout.
+bool network_printer_session_idle_expired(void) {
+    if (printer_sock < 0) return false;
+    return (xTaskGetTickCount() - s_last_activity)
+           > pdMS_TO_TICKS(NETWORK_PRINTER_IDLE_TIMEOUT_MS);
+}
+
+/* ── On-demand status query (connect → query ASB → close) ─────────── *
+ * Uses a purely *local* socket.  It deliberately never touches the
+ * persistent session variable (printer_sock): a transient status query
+ * must not corrupt the session state machine, and must not be closed out
+ * from under an in-flight print job.
+ */
+static int transient_connect_to_printer(void) {
+    settings_t s;
+    settings_load(&s);
+
+    if (s.printer_ip[0] == '\0') return -1;
+    if (s.printer_port == 0) s.printer_port = SETTINGS_DEFAULT_PORT;
+
+    int fd = tcp_connect_to(s.printer_ip, s.printer_port);
+    if (fd >= 0) {
+        ESP_LOGI(TAG, "Transient query socket opened to %s:%d",
+                 s.printer_ip, s.printer_port);
+    }
+    return fd;
+}
+
+// Connects to the printer, sends an ESC/POS peripheral-polling status request
+// (ESC GS ETX s=4), reads the 9-byte ASB response, and immediately closes
+// the socket.  Returns bytes read (>0) on success, -1 otherwise.
+int network_printer_query_status(uint8_t *buf, uint16_t bufsize) {
+    if (!buf || bufsize < ASB_STATUS_LEN) return -1;
+
+    int fd = transient_connect_to_printer();
+    if (fd < 0) return -1;
+
+    // Star SPP peripheral polling: ESC GS ETX (1B 1D 03) s=4 n1=0x00 n2=0x00
+    uint8_t cmd[] = { 0x1B, 0x1D, 0x03, 0x04, 0x00, 0x00 };
+    if (send(fd, cmd, sizeof(cmd), 0) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    // Read 9-byte ASB response (Star format: length byte + 8 data bytes)
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    int n = recv(fd, buf, bufsize, 0);
+    close(fd);   // local socket only — persistent session untouched
+
+    if (n < 0) {
+        ESP_LOGW(TAG, "Status query failed (errno %d)", errno);
+        return -1;
+    }
+    if (n > 0 && buf[0] != 0x23) {
+        // Not a Star ASB header — caller decides how to fall back.
+        ESP_LOGW(TAG, "Status response missing 0x23 header (got 0x%02X)", buf[0]);
+    }
+
+    ESP_LOGI(TAG, "Query status returned %d bytes", n);
+    return n;  // -1 if error, or number of status bytes (<= 9)
+}
+
+/* ── Quick health check (connect → probe → close) ─────────────────── */
+
+// Connects to port 9100 with a short timeout, sends DLE EOT (10 04) n=1.
+// If the printer responds, it is "available".  Closes either way and returns true/false.
+bool network_printer_is_available(void) {
+    settings_t s;
+    settings_load(&s);
+
+    if (s.printer_ip[0] == '\0' || s.printer_port == 0) return false;
+
+    int fd = tcp_connect_to(s.printer_ip, s.printer_port);
+    if (fd < 0) {
+        ESP_LOGI(TAG, "Network printer probe: not responding");
+        return false;
+    }
+
+    // DLE EOT n=1 → real-time printer status (minimal probe).
+    // Most Star/ESC-POS printers reply with 1 byte even when offline,
+    // or simply close the connection.  Either way tells us it's alive.
+    uint8_t probe_cmd[] = { 0x10, 0x04, 0x01 };
+    if (send(fd, probe_cmd, sizeof(probe_cmd), 0) < 0) {
+        ESP_LOGI(TAG, "Network printer probe: send failed (errno %d)", errno);
+        close(fd);
+        return false;
+    }
+
+    // Quick read with 200ms timeout (health check, not full query).
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t resp[16];
+    int n = recv(fd, resp, sizeof(resp), 0);
+
+    close(fd);
+
+    bool ok = (n >= 0);  // got something, or connection refused but alive
+    ESP_LOGI(TAG, "Network printer probe: %s (n=%d)", ok ? "alive" : "unreachable", n);
+    return ok;
 }
 
 // ── Model info query / cache ─────────────────────────────────────
@@ -552,14 +677,14 @@ bool wifi_printer_is_connected(void) {
 static uint8_t cached_model_info[MODEL_INFO_MAX_SIZE];
 static uint16_t cached_model_info_len = 0;
 
-int wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
-    if (!wifi_printer_is_connected()) {
+int network_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
+    if (!network_printer_is_connected()) {
         ESP_LOGW(TAG, "Not connected to printer, cannot query model info");
         return -1;
     }
 
     const uint8_t cmd[] = {0x1B, 0x23, 0x2A, 0x0A, 0x00};
-    int sent = wifi_printer_send(cmd, sizeof(cmd));
+    int sent = network_printer_send(cmd, sizeof(cmd));
     if (sent < 0) {
         ESP_LOGE(TAG, "Failed to send model info query");
         return -1;
@@ -592,7 +717,7 @@ int wifi_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
     return n;
 }
 
-const uint8_t *wifi_printer_get_cached_model_info(uint16_t *len) {
+const uint8_t *network_printer_get_cached_model_info(uint16_t *len) {
     if (cached_model_info_len == 0) {
         *len = 0;
         return NULL;

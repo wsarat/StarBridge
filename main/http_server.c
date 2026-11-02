@@ -65,7 +65,7 @@ static void scan_task(void *arg) {
 
     char ips[MAX_SCAN_RESULTS][16];
     uint8_t macs[MAX_SCAN_RESULTS][PRINTER_MAC_LEN];
-    int count = wifi_printer_scan(ip_info.ip.addr, ip_info.netmask.addr,
+    int count = network_printer_scan(ip_info.ip.addr, ip_info.netmask.addr,
                                   ips, macs, MAX_SCAN_RESULTS);
 
     for (int i = 0; i < count && i < MAX_SCAN_RESULTS; i++) {
@@ -243,8 +243,8 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_restart();
     } else {
-        wifi_printer_close();
-        wifi_printer_connect();
+        network_printer_close();
+        network_printer_connect();
     }
 
     return ESP_OK;
@@ -260,7 +260,7 @@ static esp_err_t api_scan_post_handler(httpd_req_t *req) {
 
 static esp_err_t api_reset_post_handler(httpd_req_t *req) {
     settings_reset(NULL);
-    wifi_printer_close();
+    network_printer_close();
     ESP_LOGW(TAG, "Factory reset — rebooting");
     char resp[] = "{\"status\":\"ok\",\"reboot\":true}\n";
     httpd_resp_set_type(req, "application/json");

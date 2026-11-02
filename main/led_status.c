@@ -150,7 +150,10 @@ static void led_task(void *arg) {
             bool wifi_ok = wifi_is_connected();
             bool wifi_connecting = wifi_is_connecting();
             bool bt_ok = bt_spp_is_connected();
-            bool printer_ok = wifi_printer_is_connected();
+            // On-demand TCP: the printer socket is only open during a print
+            // job, so "is_connected" would almost always be false here.  Use
+            // the 5-second availability probe result instead.
+            bool printer_ok = network_printer_available_flag();
             bool bt_active = bt_spp_is_active(BT_ACTIVE_TIMEOUT_MS);
             bool bt_ready = bt_spp_is_ready();
 

@@ -1,3 +1,6 @@
 build/
 sdkconfig
 sdkconfig.old
+
+# Research reference materials (manuals, SDK docs, reverse-engineering notes)
+ref/

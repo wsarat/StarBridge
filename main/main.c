@@ -45,18 +45,18 @@ static void log_hex(const char *prefix, const uint8_t *data, uint16_t len) {
 //   raw[4] = BufOverflow(b6), PageModeErr(b5), PaperDetectErr(b3), JamErr(b2), HeadUpErr(b1)
 //   raw[5] = BlackMark(b5), PaperEmpty(b3), NearEmptyInner(b2), NearEmptyOuter(b1)
 //   raw[6] = PaperPresent(b1=0x02)
-//   raw[7] = ETB counter (dynamic - updated from etb_state before send)
+//   raw[7] = ETB counter (real ASB: taken from the printer, which sees the
+//            ETB bytes we forward to it, so it stays in sync with etb_state)
 //   raw[8] = Presenter state (0 = no presenter)
 //
-// paperPresent (raw[6] bit 1): set to 1 when paper is present.
-// In beginCheckedBlock while loop, the SDK waits for:
+// paperPresent (raw[6] bit 1): in beginCheckedBlock() the Star SDK loops on
 //   etbCounter==1 && !paperPresent
-// Since this bridge has no paper sensor, we report paper as absent (0x00)
-// so the loop exits immediately once ETB reaches 1.
+// See RELAY_REAL_PAPER_PRESENT further down for how this bridge handles it.
+//
+// NOTE: there is deliberately no synthetic "healthy" ASB buffer here any
+// more.  Status replies either carry the printer's real ASB or, when the
+// printer is unreachable, an offline ASB (send_printer_offline_asb()).
 // ================================================================
-static uint8_t asb_status[] = {
-    0x23, 0x86, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
 
 // ===================== Default Model Info =====================
 // SDK i() method (b.java:477) sends ESC # * 0A 00, expects response with:
@@ -81,24 +81,12 @@ static uint16_t model_info_response_len = 0;
 // ETB counter incremented when 0x17 (ETB) byte seen, reset by ESC RS E
 static uint8_t etb_state = 0;
 
-// Encode etb_state into raw[7] bit positions expected by SDK x.b():
-//   SDK: ((b7 & 2)>>1) | ((b7 & 96)>>2) | ((b7 & 8)>>1) | ((b7 & 4)>>1)
-//   Maps: counter bit0 → raw bit1 (0x02), bit1 → raw bit2 (0x04),
-//         bit2 → raw bit3 (0x08), bit3 → raw bit5 (0x20), bit4 → raw bit6 (0x40)
-static uint8_t encode_etb(uint8_t counter) {
-    uint8_t r = 0;
-    if (counter & 0x01) r |= 0x02;
-    if (counter & 0x02) r |= 0x04;
-    if (counter & 0x04) r |= 0x08;
-    if (counter & 0x08) r |= 0x20;
-    if (counter & 0x10) r |= 0x40;
-    return r;
-}
-
-static void send_asb(void) {
-    asb_status[7] = encode_etb(etb_state);
-    bt_spp_send(asb_status, sizeof(asb_status));
-}
+// The SDK decodes raw[7] of an ASB with:
+//   ((b7 & 2)>>1) | ((b7 & 96)>>2) | ((b7 & 8)>>1) | ((b7 & 4)>>1)
+// i.e. counter bit0 -> raw bit1 (0x02), bit1 -> raw bit2 (0x04),
+//      bit2 -> raw bit3 (0x08), bit3 -> raw bit5 (0x20), bit4 -> raw bit6 (0x40).
+// A relayed real ASB already comes from the printer in that encoding, so no
+// local encode_etb()/send_asb() helpers are needed any more.
 
 // ===================== NVS Model Info Cache =====================
 // Stores model info per BT client MAC for persistence across reconnections
@@ -188,56 +176,113 @@ static void resolve_model_info(const uint8_t *client_mac) {
     }
 }
 
-// ===================== Printer Query Helpers =====================
-// Forward command to WiFi printer and read response (for status queries)
 
-// Mutex for printer socket access
-static SemaphoreHandle_t printer_mutex = NULL;
 
-static void forward_to_wifi_printer(const uint8_t *data, uint16_t len);
+// Forward command to network printer.  Returns false when the printer was
+// unreachable (an offline ASB is then reported to the BT client).
+static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len);
 
+// Report an unreachable/offline printer to the BT client as an offline ASB
+// so the Android app can notify the user instead of assuming success.
+static void send_printer_offline_asb(void);
+
+/*
+ * PaperPresent relay switch (ASB raw[6] bit1).
+ *
+ * 1 (chosen): relay the printer's REAL PaperPresent bit.  The printer has its
+ * own paper sensor, so the status we send the Android client is now the truth
+ * — no synthetic override.  This is the faithful option.
+ *
+ * 0 (legacy): force PaperPresent to 0 in relayed ASB responses.  It existed
+ * because the Star SDK's beginCheckedBlock() loops on
+ * `etbCounter==1 && !paperPresent` (hold-print: it waits for the printed paper
+ * to be physically removed), and the old bridge had no paper sensor of its own,
+ * so reporting "paper present" could make the client block forever waiting for
+ * a removal the bridge never observed.
+ *
+ * Trade-off accepted: with 1, a client that enables hold-print will wait for
+ * the paper-removal event reported by the real sensor.  If a deployment ever
+ * sees the SDK stall there, flip this to 0.
+ */
+#define RELAY_REAL_PAPER_PRESENT 1
+
+/*
+ * On-demand status query: connect -> send ESC/POS ASB request -> read 9-byte
+ * ASB response -> close.  Returns 0 on success (already relayed to BT client),
+ * -1 on failure (an offline ASB is reported instead).
+ *
+ * This replaces the old synthetic "everything is healthy" reply: a status
+ * request now carries the printer's real state, so an offline / cover-open /
+ * paper-out printer is visible to the Android app.
+ */
 static int query_printer_asb(void) {
-    if (xSemaphoreTake(printer_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-        // Reconnect if connection dropped
-        if (!wifi_printer_is_connected()) {
-            ESP_LOGW(TAG, "  Printer disconnected, reconnecting...");
-            wifi_printer_connect();
-        }
-        if (wifi_printer_is_connected()) {
-            // Drain stale data from socket (e.g. leftover model info response)
-            wifi_printer_drain();
-            uint8_t cmd[] = {0x1B, 0x1D, 0x03, 0x04, 0x00, 0x00};
-            wifi_printer_send(cmd, sizeof(cmd));
-            uint8_t asb[9];
-            int n = wifi_printer_read(asb, sizeof(asb));
-            xSemaphoreGive(printer_mutex);
-            if (n >= 9 && asb[0] == 0x23) {
-                // Clear paperPresent bit (raw[6] & ~0x02): some SDK code paths
-                // (e.g. p.java) check !paperPresent and reject the printer if
-                // paper is loaded. Keep all other status bits from real printer.
-                asb[6] &= ~0x02;
-                log_hex("PRINTER_ASB", asb, 9);
-                bt_spp_send(asb, 9);
-                ESP_LOGI(TAG, "  Relayed ASB from printer");
-                return 0;
-            }
-            if (n >= 9) {
-                ESP_LOGW(TAG, "  Printer response missing 0x23 header (got 0x%02X), using synthetic", asb[0]);
-            } else {
-                ESP_LOGW(TAG, "  No ASB response from printer, using synthetic");
-            }
-        } else {
-            xSemaphoreGive(printer_mutex);
-            ESP_LOGW(TAG, "  Printer still unavailable");
-        }
-    } else {
-        ESP_LOGW(TAG, "  Could not lock printer mutex");
+    uint8_t asb[ASB_STATUS_LEN];
+    int n = network_printer_query_status(asb, sizeof(asb));
+
+    if (n >= ASB_STATUS_LEN && asb[0] == 0x23) {
+#if !RELAY_REAL_PAPER_PRESENT
+        asb[6] &= (uint8_t)~0x02;   // clear PaperPresent — see switch above
+#endif
+        log_hex("PRINTER_ASB", asb, ASB_STATUS_LEN);
+        bt_spp_send(asb, ASB_STATUS_LEN);
+        ESP_LOGI(TAG, "  Relayed real ASB from printer");
+        return 0;
     }
-    // Fallback: send synthetic ASB
-    send_asb();
+
+    // Printer unreachable or answered with a non-Star header.  Report the
+    // failure rather than claiming the printer is healthy, so the Android
+    // app can notify the user or queue the job for retry.
+    ESP_LOGW(TAG, "  No usable ASB from printer (n=%d) - reporting offline", n);
+    send_printer_offline_asb();
     return -1;
 }
 
+/*
+ * ASB reply used when the network printer cannot be reached at print time.
+ * Byte layout (see the ASB block at the top of this file):
+ *   raw[2] bit3 = Offline.
+ * Reporting Offline (rather than silently dropping the job) is what makes the
+ * Android StarPRNT client's endCheckedBlock() fail and surface the error to
+ * the user instead of pretending the receipt printed.
+ */
+static void send_printer_offline_asb(void) {
+    static const uint8_t offline_asb[] = {
+        0x23, 0x86, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    log_hex("PRINTER_OFFLINE_ASB", offline_asb, sizeof(offline_asb));
+    bt_spp_send(offline_asb, sizeof(offline_asb));
+}
+
+/* Lazy connect -> forward.  The session is left OPEN on purpose: one receipt
+ * arrives as many chunks, and closing between chunks would reconnect per
+ * fragment (and let a status query interleave mid-job).  The socket is reaped
+ * by the idle timer in status_check_task() after NETWORK_PRINTER_IDLE_TIMEOUT_MS
+ * of no traffic, so other devices still get their turn at the printer.
+ * Returns true on success; on failure an offline ASB is reported to the BT
+ * client so the app can notify the user / retry.
+ */
+static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
+    if (!network_printer_is_connected()) {
+        if (network_printer_connect() != 0) {
+            ESP_LOGE(TAG, "Network printer unavailable - reporting offline to BT client");
+            send_printer_offline_asb();
+            return false;
+        }
+    } else {
+        // Session already open - drop stale bytes so responses stay aligned.
+        network_printer_drain();
+    }
+
+    int sent = network_printer_send(data, len);
+    if (sent < 0) {
+        ESP_LOGE(TAG, "Failed to forward %d bytes - reporting offline to BT client", len);
+        send_printer_offline_asb();
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Forwarded %d bytes to network printer", sent);
+    return true;
+}
 // ===================== Local Command Handling =====================
 // Reverse-engineered from StarIOSDK decompilation:
 //
@@ -386,55 +431,53 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
     return 0;
 }
 
-// Forward data to WiFi printer (raw pass-through)
-static void forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
-    if (!wifi_printer_is_connected()) {
-        ESP_LOGI(TAG, "WiFi printer not connected, attempting to connect...");
-        if (wifi_printer_connect() != 0) {
-            ESP_LOGE(TAG, "Failed to connect to WiFi printer");
-            return;
-        }
-    }
+/* ── Availability flag + session reaper + 5-second health check ────── *
+ * Status of the most recent probe, readable by other modules (LED status,
+ * web UI) so they can show a real "printer offline" state.
+ */
+static volatile bool s_printer_available = false;
 
-    int sent = wifi_printer_send(data, len);
-    if (sent < 0) {
-        ESP_LOGE(TAG, "Failed to forward data to WiFi printer");
-    }
+bool network_printer_available_flag(void) {
+    return s_printer_available;
 }
 
-// WiFi printer model info query task (runs once on connect)
-static void query_printer_model_task(void *arg) {
-    uint8_t resp_buf[MODEL_INFO_MAX_SIZE];
-    int n = wifi_printer_query_model_info(resp_buf, sizeof(resp_buf));
-    if (n > 0) {
-        ESP_LOGI(TAG, "Printer model info cached: %d bytes", n);
-    } else {
-        ESP_LOGW(TAG, "Could not query printer model info");
-    }
-    vTaskDelete(NULL);
-}
+/*
+ * Runs at 1 Hz so an idle print session is reaped promptly, and probes the
+ * printer every 5 seconds.
+ *
+ * The probe deliberately opens its own transient socket (see
+ * network_printer_is_available), so it is skipped while a print session is
+ * open — many receipt printers accept only one TCP client at a time and a
+ * concurrent probe would either fail or steal the session.
+ */
+static void status_check_task(void *arg) {
+    (void)arg;
+    int seconds = 0;
 
-// Called when WiFi printer connects — query and cache model info
-static void on_wifi_printer_connected(void) {
-    xTaskCreatePinnedToCore(query_printer_model_task, "model_q", 4096, NULL, 2, NULL, 0);
-}
-
-// Maintenance task: reconnect WiFi printer if needed
-static void maintenance_task(void *arg) {
-    bool was_connected = false;
     while (1) {
-        bool connected = wifi_printer_is_connected();
-        if (!connected && was_connected) {
-            ESP_LOGW(TAG, "WiFi printer connection lost");
+        // 1 Hz: reap an idle session so other devices can use the printer.
+        if (network_printer_session_idle_expired()) {
+            ESP_LOGI(TAG, "Printer session idle %dms - closing so others can connect",
+                     NETWORK_PRINTER_IDLE_TIMEOUT_MS);
+            network_printer_close();
         }
-        if (!connected) {
-            ESP_LOGI(TAG, "Attempting to reconnect to WiFi printer...");
-            if (wifi_printer_connect() == 0) {
-                on_wifi_printer_connected();
+
+        // 5 Hz... every 5 s: lightweight availability probe.
+        if (++seconds >= 5) {
+            seconds = 0;
+            if (network_printer_is_connected()) {
+                // Session already proves reachability; don't open a 2nd socket.
+                s_printer_available = true;
+            } else {
+                bool avail = network_printer_is_available();
+                if (avail != s_printer_available) {
+                    ESP_LOGI(TAG, "Network printer %s", avail ? "available" : "OFFLINE");
+                }
+                s_printer_available = avail;
             }
         }
-        was_connected = connected;
-        vTaskDelay(pdMS_TO_TICKS(5000));
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
@@ -531,10 +574,7 @@ void app_main(void) {
     // Load and show settings
     settings_t settings;
     settings_load(&settings);
-    ESP_LOGI(TAG, "  WiFi printer: %s:%d", settings.printer_ip, settings.printer_port);
-
-    // Initialize printer mutex
-    printer_mutex = xSemaphoreCreateMutex();
+    ESP_LOGI(TAG, "  Network printer: %s:%d", settings.printer_ip, settings.printer_port);
 
     // ── Decide mode: AP (setup) vs STA ─────────────────────────────
     gpio_config_t btn_cfg = {
@@ -563,10 +603,14 @@ void app_main(void) {
         wifi_init_sta();
         http_server_start();
 
-        // Connect to WiFi printer and query model info
-        if (wifi_printer_connect() == 0) {
-            on_wifi_printer_connected();
-        }
+        // NOTE: no boot-time connect to the network printer here.
+        // The old code spawned a model-info query task and then immediately
+        // closed the socket (a race that closed it before the task ran) — and
+        // that cache was never read anyway: resolve_model_info() above rejects
+        // the printer's length-byte format because the Star SDK expects the
+        // comma-separator format.  Printer reachability is now established by
+        // status_check_task() every 5 s instead of blocking boot for up to 5 s
+        // when the printer happens to be powered off.
 
         // Initialize Bluetooth with Star OUI MAC
         ESP_LOGI(TAG, "Initializing Bluetooth...");
@@ -576,8 +620,8 @@ void app_main(void) {
         ESP_LOGI(TAG, "Starting SPP server...");
         bt_spp_start();
 
-        // Start maintenance task
-        xTaskCreatePinnedToCore(maintenance_task, "maint", 4096, NULL, 2, NULL, 0);
+        // Start 5-second status checker task
+        xTaskCreatePinnedToCore(status_check_task, "status", 4096, NULL, 2, NULL, 1);
 
         // Start BT receive task
         xTaskCreatePinnedToCore(bt_receive_task, "bt_rx", 4096, NULL, 3, NULL, 1);
