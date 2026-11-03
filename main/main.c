@@ -10,6 +10,7 @@
 #include "wifi_client.h"
 #include "nvs_settings.h"
 #include "http_server.h"
+#include "star_translate.h"
 #include "esp_netif.h"
 #include "driver/gpio.h"
 
@@ -79,7 +80,8 @@ static uint16_t model_info_response_len = 0;
 
 // ===================== ETB State =====================
 // ETB counter incremented when 0x17 (ETB) byte seen, reset by ESC RS E
-static uint8_t etb_state = 0;
+// Visible to star_translate.c for ASB synthesis (byte 7 of Star ASB).
+uint8_t etb_state = 0;
 
 // The SDK decodes raw[7] of an ASB with:
 //   ((b7 & 2)>>1) | ((b7 & 96)>>2) | ((b7 & 8)>>1) | ((b7 & 4)>>1)
@@ -177,6 +179,8 @@ static void resolve_model_info(const uint8_t *client_mac) {
 }
 
 
+
+/* ─── Forward declarations (network printer helpers) ────────────── */
 
 // Forward command to network printer.  Returns false when the printer was
 // unreachable (an offline ASB is then reported to the BT client).
@@ -316,6 +320,18 @@ static uint16_t find_next_command_boundary(const uint8_t *data, uint16_t len, ui
 
 static int try_handle_locally(const uint8_t *data, uint16_t len) {
     if (len < 2) return 0;
+
+    /* ─── Star-to-ESC/POS translation (generic printer support) ─────
+     * In GENERIC_MODE: Star proprietary commands are translated to
+     * generic ESC/POS equivalents (DLE EOT queries → synthetic Star ASB).
+     * Standard ESC/POS print data (text, barcodes, images) passes through
+     * unchanged to the WiFi printer.
+     * In STARLINE_MODE: returns 0 immediately (no translation). */
+
+    {
+        int r = star_translate_command(data, len);
+        if (r != 0) return r;  // handled by translator or pass through
+    }
 
     // ESC GS ETX (1B 1D 03) — status/transaction commands
     if (len >= 3 && data[0] == 0x1B && data[1] == 0x1D && data[2] == 0x03) {
@@ -602,10 +618,26 @@ void app_main(void) {
     settings_init();
     nvs_model_init();
 
-    // Load and show settings
+    // Load and show settings (includes bridge mode + model for generic support)
     settings_t settings;
     settings_load(&settings);
-    ESP_LOGI(TAG, "  Network printer: %s:%d", settings.printer_ip, settings.printer_port);
+
+    /* Initialize bridge mode (generic ESC/POS translator). */
+    star_bridge_set_mode(
+        settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC
+            ? GENERIC_MODE : STARLINE_MODE);
+
+    if (settings.printer_model[0]) {
+        star_bridge_set_printer_model(settings.printer_model);
+    }
+
+    if (settings.printer_model[0]) {
+        star_bridge_set_printer_model(settings.printer_model);
+    }
+
+    ESP_LOGI(TAG, "  Network printer: %s:%d (mode=%s)", settings.printer_ip,
+             settings.printer_port,
+             settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR");
 
     // ── Decide mode: AP (setup) vs STA ─────────────────────────────
     gpio_config_t btn_cfg = {

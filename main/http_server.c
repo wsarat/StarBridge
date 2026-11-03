@@ -17,6 +17,7 @@
 
 #include "http_server.h"
 #include "nvs_settings.h"
+#include "star_translate.h"
 #include "wifi_client.h"
 
 static const char *TAG = "httpd";
@@ -123,12 +124,16 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         "\"printer_mac\":\"%s\","
         "\"printer_ip\":\"%s\","
         "\"printer_port\":%d,"
-        "\"wifi_ssid\":\"%s\""
+        "\"wifi_ssid\":\"%s\","
+        "\"bridge_mode\":%d,"
+        "\"printer_model\":\"%s\""
         "}\n",
         s_current_settings.printer_mac_str,
         s_current_settings.printer_ip,
         s_current_settings.printer_port,
-        esc_ssid);
+        esc_ssid,
+        s_current_settings.bridge_mode,
+        s_current_settings.printer_model[0] ? s_current_settings.printer_model : "default");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, n);
     return ESP_OK;
@@ -226,11 +231,51 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         }
     }
 
+    // parse bridge_mode (0=Star, 1=Generic)
+    char *bmk = strstr(content, "\"bridge_mode\"");
+    if (bmk) {
+        char *val = strchr(bmk, ':');
+        if (val) {
+            val++;
+            while (*val == ' ' || *val == '\t') val++;
+            int mode = atoi(val);
+            if (mode >= 0 && mode <= 1) new.bridge_mode = (uint8_t)mode;
+        }
+    }
+
+    // parse printer_model (string)
+    char *pmk = strstr(content, "\"printer_model\"");
+    if (pmk) {
+        char *val = strchr(pmk, ':');
+        if (val) {
+            val++;
+            while (*val == ' ' || *val == '\t') val++;
+            if (*val == '"') val++;
+            char *end = val;
+            while (*end && *end != '"') end++;
+            if (end > val && (end - val) < (int)sizeof(new.printer_model)) {
+                memcpy(new.printer_model, val, end - val);
+                new.printer_model[end - val] = 0;
+            } else {
+                new.printer_model[0] = 0;  // empty string → use default
+            }
+        }
+    }
+
     settings_save(&new);
     s_current_settings = new;
 
-    ESP_LOGI(TAG, "Settings updated: mac=%s ip=%s:%d",
-             new.printer_mac_str, new.printer_ip, new.printer_port);
+    /* Apply bridge mode change immediately (in case user switched from Star→Generic). */
+    star_bridge_set_mode(
+        new.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? GENERIC_MODE : STARLINE_MODE);
+    if (new.printer_model[0]) {
+        star_bridge_set_printer_model(new.printer_model);
+    }
+
+    ESP_LOGI(TAG, "Settings updated: mac=%s ip=%s:%d mode=%s model=\"%s\"",
+             new.printer_mac_str, new.printer_ip, new.printer_port,
+             new.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
+             new.printer_model[0] ? new.printer_model : "(default)");
 
     char resp[] = "{\"status\":\"ok\"}\n";
     httpd_resp_set_type(req, "application/json");

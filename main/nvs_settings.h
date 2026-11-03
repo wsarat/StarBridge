@@ -4,19 +4,32 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* ─── Connection settings ─────────────────────────────────────── */
 #define SETTINGS_MAC_LEN       6
 #define SETTINGS_MAC_STR_LEN   18
 #define SETTINGS_PRINTER_IP_MAX  40
 #define SETTINGS_DEFAULT_PORT    9100
 #define SETTINGS_DEFAULT_IP      "192.168.7.232"
 
+/* ─── Bridge mode (generic printer support) ───────────────────── */
+#define SETTINGS_BRIDGE_MODE_STARMICRONICS   0  // Star TSP143 passthrough (default)
+#define SETTINGS_BRIDGE_MODE_GENERIC         1  // Generic ESC/POS translation
+
+/* ─── Settings struct (persisted in NVS) ─────────────────────── */
 typedef struct {
+    /* Printer connection (WiFi) */
     uint8_t  printer_mac[SETTINGS_MAC_LEN];   // 0 if unset
     char     printer_mac_str[SETTINGS_MAC_STR_LEN];
-    char     printer_ip[SETTINGS_PRINTER_IP_MAX];  // cached IP
+    char     printer_ip[SETTINGS_PRINTER_IP_MAX];  // cached IP (DHCP)
     uint16_t printer_port;
+
+    /* WiFi STA config */
     char     wifi_ssid[32];
     char     wifi_pass[64];
+
+    /* Bridge mode (generic printer support) */
+    uint8_t  bridge_mode;         // 0=Star, 1=Generic ESC/POS
+    char     printer_model[32];   // e.g. "XP-58", "HP_RT382"
 } settings_t;
 
 void settings_init(void);

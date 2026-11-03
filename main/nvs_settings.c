@@ -77,11 +77,24 @@ void settings_load(settings_t *s) {
         nvs_commit(s_handle);
     }
 
+    /* Bridge mode (generic printer support) */
+    nvs_get_u8(s_handle, "bridge_mode", &s->bridge_mode);
+    if (s->bridge_mode > 1) s->bridge_mode = SETTINGS_BRIDGE_MODE_STARMICRONICS;
+
+    len = sizeof(s->printer_model) - 1;
+    nvs_get_str(s_handle, "printer_model", s->printer_model, &len);
+    s->printer_model[sizeof(s->printer_model) - 1] = 0;
+
     if (s->printer_mac_str[0]) {
-        ESP_LOGI(TAG, "Loaded settings: mac=%s ip=%s:%d",
-                 s->printer_mac_str, s->printer_ip, s->printer_port);
+        ESP_LOGI(TAG, "Loaded settings: mac=%s ip=%s:%d mode=%s model=\"%s\"",
+                 s->printer_mac_str, s->printer_ip, s->printer_port,
+                 s->bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
+                 s->printer_model[0] ? s->printer_model : "(default)");
     } else {
-        ESP_LOGI(TAG, "Loaded settings: ip=%s:%d (no MAC)", s->printer_ip, s->printer_port);
+        ESP_LOGI(TAG, "Loaded settings: ip=%s:%d mode=%s model=\"%s\"",
+                 s->printer_ip, s->printer_port,
+                 s->bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
+                 s->printer_model[0] ? s->printer_model : "(default)");
     }
 }
 
@@ -95,21 +108,28 @@ void settings_save(const settings_t *s) {
     nvs_set_u16(s_handle, "printer_port", s->printer_port);
     if (s->wifi_ssid[0]) nvs_set_str(s_handle, "wifi_ssid", s->wifi_ssid);
     if (s->wifi_pass[0]) nvs_set_str(s_handle, "wifi_pass", s->wifi_pass);
+
+    /* Bridge mode and model (generic printer support) */
+    nvs_set_u8(s_handle, "bridge_mode", s->bridge_mode);
+    if (s->printer_model[0]) nvs_set_str(s_handle, "printer_model", s->printer_model);
+
     nvs_commit(s_handle);
 
-    ESP_LOGI(TAG, "Saved settings: mac=%s ip=%s:%d",
-             s->printer_mac_str, s->printer_ip, s->printer_port);
+    ESP_LOGI(TAG, "Saved settings: mac=%s ip=%s:%d mode=%s model=\"%s\"",
+             s->printer_mac_str, s->printer_ip, s->printer_port,
+             s->bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
+             s->printer_model[0] ? s->printer_model : "(default)");
 }
 
 void settings_reset(settings_t *s) {
-    if (s_open) {
-        nvs_erase_all(s_handle);
-        nvs_commit(s_handle);
-    }
+    if (s_open) nvs_erase_all(s_handle);
+    if (s_open) nvs_commit(s_handle);
+
     if (s) {
         memset(s, 0, sizeof(*s));
         s->printer_port = SETTINGS_DEFAULT_PORT;
         strncpy(s->printer_ip, SETTINGS_DEFAULT_IP, sizeof(s->printer_ip) - 1);
         s->printer_ip[sizeof(s->printer_ip) - 1] = 0;
+        s->bridge_mode = SETTINGS_BRIDGE_MODE_STARMICRONICS;  // default to Star mode
     }
 }
