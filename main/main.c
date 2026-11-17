@@ -631,10 +631,6 @@ void app_main(void) {
         star_bridge_set_printer_model(settings.printer_model);
     }
 
-    if (settings.printer_model[0]) {
-        star_bridge_set_printer_model(settings.printer_model);
-    }
-
     ESP_LOGI(TAG, "  Network printer: %s:%d (mode=%s)", settings.printer_ip,
              settings.printer_port,
              settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR");
