@@ -126,14 +126,18 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         "\"printer_port\":%d,"
         "\"wifi_ssid\":\"%s\","
         "\"bridge_mode\":%d,"
-        "\"printer_model\":\"%s\""
+        "\"printer_model\":\"%s\","
+        "\"paper_present\":%s,"
+        "\"query_interval_ms\":%u"
         "}\n",
         s_current_settings.printer_mac_str,
         s_current_settings.printer_ip,
         s_current_settings.printer_port,
         esc_ssid,
         s_current_settings.bridge_mode,
-        s_current_settings.printer_model[0] ? s_current_settings.printer_model : "default");
+        s_current_settings.printer_model[0] ? s_current_settings.printer_model : "default",
+        s_current_settings.paper_present ? "true" : "false",
+        (unsigned int)s_current_settings.query_interval_ms);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, n);
     return ESP_OK;
@@ -262,6 +266,35 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         }
     }
 
+    // parse paper_present (boolean)
+    char *pkm = strstr(content, "\"paper_present\"");
+    if (pkm) {
+        char *val = strchr(pkm, ':');
+        if (val) {
+            val++;
+            while (*val == ' ' || *val == '\t') val++;
+            if (strncmp(val, "true", 4) == 0 || strncmp(val, "1", 1) == 0) {
+                new.paper_present = true;
+            } else if (strncmp(val, "false", 5) == 0 || strncmp(val, "0", 1) == 0) {
+                new.paper_present = false;
+            }
+        }
+    }
+
+    // parse query_interval_ms (integer, min 100ms)
+    char *qim = strstr(content, "\"query_interval_ms\"");
+    if (qim) {
+        char *val = strchr(qim, ':');
+        if (val) {
+            val++;
+            while (*val == ' ' || *val == '\t') val++;
+            uint32_t interval = (uint32_t)atoi(val);
+            if (interval < 100) interval = 100;  // min 100ms
+            if (interval > 60000) interval = 60000;  // max 60s
+            new.query_interval_ms = interval;
+        }
+    }
+
     settings_save(&new);
     s_current_settings = new;
 
@@ -272,10 +305,15 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         star_bridge_set_printer_model(new.printer_model);
     }
 
-    ESP_LOGI(TAG, "Settings updated: mac=%s ip=%s:%d mode=%s model=\"%s\"",
+    /* Apply translation layer runtime config immediately. */
+    star_bridge_set_paper_present(new.paper_present);
+    star_bridge_set_query_interval_ms(new.query_interval_ms);
+
+    ESP_LOGI(TAG, "Settings updated: mac=%s ip=%s:%d mode=%s model=\"%s\" paper=%s interval=%u ms",
              new.printer_mac_str, new.printer_ip, new.printer_port,
              new.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
-             new.printer_model[0] ? new.printer_model : "(default)");
+             new.printer_model[0] ? new.printer_model : "(default)",
+             new.paper_present ? "ON" : "OFF", (unsigned int)new.query_interval_ms);
 
     char resp[] = "{\"status\":\"ok\"}\n";
     httpd_resp_set_type(req, "application/json");

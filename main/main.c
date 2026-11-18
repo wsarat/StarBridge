@@ -631,9 +631,14 @@ void app_main(void) {
         star_bridge_set_printer_model(settings.printer_model);
     }
 
-    ESP_LOGI(TAG, "  Network printer: %s:%d (mode=%s)", settings.printer_ip,
+    /* Apply translation layer runtime config from NVS. */
+    star_bridge_set_paper_present(settings.paper_present);
+    star_bridge_set_query_interval_ms(settings.query_interval_ms);
+
+    ESP_LOGI(TAG, "  Network printer: %s:%d (mode=%s paper=%s interval=%u ms)", settings.printer_ip,
              settings.printer_port,
-             settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR");
+             settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
+             settings.paper_present ? "ON" : "OFF", (unsigned int)settings.query_interval_ms);
 
     // ── Decide mode: AP (setup) vs STA ─────────────────────────────
     gpio_config_t btn_cfg = {

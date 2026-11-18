@@ -30,10 +30,19 @@ Written for the StarBridge ESP32 firmware.
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Bridge mode selection */
+/* ─── Constants (moved from wifi_client.h for proper encapsulation) ─── */
+
+// Maximum size for synthesized model info response (e.g. "1B 23 2A 2C XP-58-UEVer1.0 0A 00").
+#define STAR_MODEL_INFO_MAX_SIZE  64
+
+// Length of a Star 9-byte ASB (Automatic Status Back) frame.
+#define STAR_ASB_LEN              9
+
+/* ─── Bridge mode selection ─────────────────────────────────────── */
+
 typedef enum {
     STARLINE_MODE = 0,   // Passthrough: real Star TSP143 (default)
-    GENERIC_MODE = 1,    // Translation: generic ESC/POS printer
+    GENERIC_MODE  = 1,   // Translation: generic ESC/POS printer
 } star_bridge_mode_t;
 
 /* ─── Mode / configuration API (called once at startup or from web UI) ─── */
@@ -41,30 +50,47 @@ typedef enum {
 // Set translation mode. Use GENERIC_MODE for cheap Chinese printers.
 void star_bridge_set_mode(star_bridge_mode_t mode);
 
-// Get current mode (0 = Star passthrough, 1 = generic translation)
+// Get current mode (0 = Star passthrough, 1 = generic translation).
 star_bridge_mode_t star_bridge_get_mode(void);
 
 // Set printer model name shown in Star model info response.
 // Default: "XP-58" (Xprinter, cheapest ESC/POS receipt printer).
 void star_bridge_set_printer_model(const char *model);
 
-// Get current model string (for web UI / diagnostics)
+// Get current model string (for web UI / diagnostics).
 const char *star_bridge_get_printer_model(void);
+
+// Set whether the bridge reports paper as present (true) or absent (false).
+// Default: true (paper present) — prevents hold-print stalls when
+// the generic printer's paper sensor isn't being queried.
+// Call from NVS restore or web UI PUT handler.
+void star_bridge_set_paper_present(bool present);
+
+// Get current paper-present override setting.
+bool star_bridge_get_paper_present(void);
+
+// Set minimum interval (in milliseconds) between status queries to avoid
+// flooding the printer with connections.  Default: 500ms.
+void star_bridge_set_query_interval_ms(uint32_t ms);
+
+// Get current query interval (for diagnostics / web UI).
+uint32_t star_bridge_get_query_interval_ms(void);
 
 /* ─── Translation entry (called from try_handle_locally in main.c) ──────
 
    Called for each Star protocol command from the BT client.
-   
+
    Returns:
      > 0  = consumed N bytes locally (response sent to BT client)
       -N  = forward -N bytes unchanged to WiFi printer
        0  = unknown Star command, pass through (generic ESC/POS data)
 
    In GENERIC_MODE:
-     • Standard ESC/OS commands (text, barcodes, cut/feed) → forward to printer unchanged
+     • Standard ESC/POS commands (text, barcodes, cut/feed) → forward to printer unchanged
      • Star proprietary status queries (DLE EOT n=1..4) → query printer, synthesize fake Star ASB
      • Model info queries (ESC # * 0A 00) → synthesize from local model string
-     • Error recovery (DLE ENQ n=1,2) → forward (generic printers ignore it harmlessly)
+     • DLE ENQ (error recovery) → forwarded to printer (generic printers ignore harmlessly)
+     • DLE DC4 n=3,4 → forward to printer (generic printers may not understand)
 
    In STARLINE_MODE: returns 0 (no translation — Star passthrough mode unchanged).
 */
@@ -72,7 +98,11 @@ const char *star_bridge_get_printer_model(void);
 // Main dispatch — called from try_handle_locally() in main.c.
 int star_translate_command(const uint8_t *data, uint16_t len);
 
-/* ─── ASB synthesis helpers (used internally by the translator) ────── */
+/* ─── ASB synthesis helpers (used internally by the translator) ──────
+
+   These functions are exported for testing / diagnostics.  They are also
+   called internally by the translator when querying a generic printer.
+*/
 
 // Handle a generic printer's single-byte DLE EOT response and synthesize
 // a fake 9-byte Star ASB frame to send back to the tablet.

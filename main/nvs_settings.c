@@ -85,16 +85,23 @@ void settings_load(settings_t *s) {
     nvs_get_str(s_handle, "printer_model", s->printer_model, &len);
     s->printer_model[sizeof(s->printer_model) - 1] = 0;
 
+    /* Translation layer runtime config */
+    nvs_get_u8(s_handle, "paper_present", (uint8_t *)&s->paper_present);
+    nvs_get_u32(s_handle, "query_interval_ms", &s->query_interval_ms);
+    if (s->query_interval_ms == 0) s->query_interval_ms = 500;  // default 500ms
+
     if (s->printer_mac_str[0]) {
-        ESP_LOGI(TAG, "Loaded settings: mac=%s ip=%s:%d mode=%s model=\"%s\"",
+        ESP_LOGI(TAG, "Loaded settings: mac=%s ip=%s:%d mode=%s model=\"%s\" paper=%s interval=%u ms",
                  s->printer_mac_str, s->printer_ip, s->printer_port,
                  s->bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
-                 s->printer_model[0] ? s->printer_model : "(default)");
+                 s->printer_model[0] ? s->printer_model : "(default)",
+                 s->paper_present ? "ON" : "OFF", (unsigned int)s->query_interval_ms);
     } else {
-        ESP_LOGI(TAG, "Loaded settings: ip=%s:%d mode=%s model=\"%s\"",
+        ESP_LOGI(TAG, "Loaded settings: ip=%s:%d mode=%s model=\"%s\" paper=%s interval=%u ms",
                  s->printer_ip, s->printer_port,
                  s->bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
-                 s->printer_model[0] ? s->printer_model : "(default)");
+                 s->printer_model[0] ? s->printer_model : "(default)",
+                 s->paper_present ? "ON" : "OFF", (unsigned int)s->query_interval_ms);
     }
 }
 
@@ -113,12 +120,17 @@ void settings_save(const settings_t *s) {
     nvs_set_u8(s_handle, "bridge_mode", s->bridge_mode);
     if (s->printer_model[0]) nvs_set_str(s_handle, "printer_model", s->printer_model);
 
+    /* Translation layer runtime config */
+    nvs_set_u8(s_handle, "paper_present", (uint8_t)s->paper_present);
+    nvs_set_u32(s_handle, "query_interval_ms", s->query_interval_ms);
+
     nvs_commit(s_handle);
 
-    ESP_LOGI(TAG, "Saved settings: mac=%s ip=%s:%d mode=%s model=\"%s\"",
+    ESP_LOGI(TAG, "Saved settings: mac=%s ip=%s:%d mode=%s model=\"%s\" paper=%s interval=%u ms",
              s->printer_mac_str, s->printer_ip, s->printer_port,
              s->bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
-             s->printer_model[0] ? s->printer_model : "(default)");
+             s->printer_model[0] ? s->printer_model : "(default)",
+             s->paper_present ? "ON" : "OFF", (unsigned int)s->query_interval_ms);
 }
 
 void settings_reset(settings_t *s) {
@@ -131,5 +143,7 @@ void settings_reset(settings_t *s) {
         strncpy(s->printer_ip, SETTINGS_DEFAULT_IP, sizeof(s->printer_ip) - 1);
         s->printer_ip[sizeof(s->printer_ip) - 1] = 0;
         s->bridge_mode = SETTINGS_BRIDGE_MODE_STARMICRONICS;  // default to Star mode
+        s->paper_present = true;       // default: paper present (prevents hold-print stalls)
+        s->query_interval_ms = 500;    // default: 500ms rate limit
     }
 }

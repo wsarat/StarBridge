@@ -30,6 +30,10 @@ typedef struct {
     /* Bridge mode (generic printer support) */
     uint8_t  bridge_mode;         // 0=Star, 1=Generic ESC/POS
     char     printer_model[32];   // e.g. "XP-58", "HP_RT382"
+
+    /* Translation layer runtime config (persisted in NVS) */
+    bool     paper_present;       // true = report paper present (prevents hold-print stalls)
+    uint32_t query_interval_ms;   // min ms between status queries (rate limit)
 } settings_t;
 
 void settings_init(void);

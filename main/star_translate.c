@@ -28,6 +28,7 @@ Written for the StarBridge ESP32 firmware.  Handles: DoorDash, GrubHub, Square t
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 
 #include "star_translate.h"
@@ -39,28 +40,155 @@ extern uint8_t etb_state;  // ETB counter from main.c (used in ASB synthesis)
 
 static const char *TAG = "star_xlate";
 
-/* ─── Mode / configuration (runtime, stored in NVS) ─────────────── */
+/* ─── Constants ─────────────────────────────────────────────────── */
 
+#define OFFLINE_ASB_LEN  STAR_ASB_LEN  // 9 bytes, always offline
+
+/* ─── Shared state (protected by s_mutex) ───────────────────────── */
+
+// Thread-safe mutex for mode and model configuration.
+// Prevents race conditions when the HTTP server task changes mode
+// while the BT task is translating commands.
+static SemaphoreHandle_t s_mutex = NULL;
+
+// Bridge mode (STARLINE_MODE or GENERIC_MODE).
 static star_bridge_mode_t s_bridge_mode = STARLINE_MODE;
-static char s_printer_model[32] = "XP-58";  // Default: Xprinter (cheapest ESC/POS printer)
+
+// Printer model name shown in Star model info response.
+static char s_printer_model[32] = "XP-58";  // Default: Xprinter
+
+// Paper-present override: true = report paper present (prevents hold-print stalls).
+// Default: true.  Set via star_bridge_set_paper_present() or NVS restore.
+static bool s_paper_present = true;
+
+// Minimum interval between status queries (ms), to avoid flooding the printer.
+// Default: 500ms.  Configurable via star_bridge_set_query_interval_ms().
+static uint32_t s_query_interval_ms = 500;
+
+// Timestamp of the last status query (FreeRTOS ticks).
+static TickType_t s_last_query_tick = 0;
+
+/* ─── Mutex helpers ─────────────────────────────────────────────── */
+
+// Ensure the mutex is created (called once at first use).
+static void ensure_mutex(void) {
+    if (!s_mutex) {
+        s_mutex = xSemaphoreCreateMutex();
+        if (s_mutex) {
+            ESP_LOGD(TAG, "Translation mutex created");
+        }
+    }
+}
+
+// Lock the mutex; returns true on success, false if timeout.
+static bool lock_mutex(uint32_t timeout_ms) {
+    ensure_mutex();
+    if (!s_mutex) return false;
+    return xSemaphoreTake(s_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+// Unlock the mutex.
+static void unlock_mutex(void) {
+    if (s_mutex) {
+        xSemaphoreGive(s_mutex);
+    }
+}
+
+/* ─── Mode / configuration API ──────────────────────────────────── */
 
 void star_bridge_set_mode(star_bridge_mode_t mode) {
+    if (!lock_mutex(100)) return;
     s_bridge_mode = mode;
+    unlock_mutex();
 }
 
 star_bridge_mode_t star_bridge_get_mode(void) {
-    return s_bridge_mode;
+    if (!lock_mutex(100)) return STARLINE_MODE;
+    star_bridge_mode_t m = s_bridge_mode;
+    unlock_mutex();
+    return m;
 }
 
 void star_bridge_set_printer_model(const char *model) {
+    if (!lock_mutex(100)) return;
     if (model) {
         strncpy(s_printer_model, model, sizeof(s_printer_model) - 1);
         s_printer_model[sizeof(s_printer_model) - 1] = '\0';
     }
+    unlock_mutex();
 }
 
 const char *star_bridge_get_printer_model(void) {
-    return s_printer_model;
+    if (!lock_mutex(100)) return "XP-58";
+    const char *m = s_printer_model;
+    unlock_mutex();
+    return m;
+}
+
+// Paper-present override: true = report paper present (prevents hold-print stalls).
+// Default: true.  Set via star_bridge_set_paper_present() or NVS restore.
+void star_bridge_set_paper_present(bool present) {
+    if (!lock_mutex(100)) return;
+    s_paper_present = present;
+    ESP_LOGI(TAG, "Paper present override set to %s", present ? "ON" : "OFF");
+    unlock_mutex();
+}
+
+bool star_bridge_get_paper_present(void) {
+    if (!lock_mutex(100)) return true;  // default: paper present
+    bool p = s_paper_present;
+    unlock_mutex();
+    return p;
+}
+
+// Rate-limit config.
+void star_bridge_set_query_interval_ms(uint32_t ms) {
+    if (!lock_mutex(100)) return;
+    s_query_interval_ms = ms;
+    unlock_mutex();
+}
+
+uint32_t star_bridge_get_query_interval_ms(void) {
+    if (!lock_mutex(100)) return 500;  // default
+    uint32_t i = s_query_interval_ms;
+    unlock_mutex();
+    return i;
+}
+
+/* ─── Rate-limit check ─────────────────────────────────────────── */
+
+// Returns true if enough time has passed since the last status query.
+// If not, logs a rate-limit warning and returns false.
+static bool check_query_rate_limit(void) {
+    if (!lock_mutex(100)) return true;  // if mutex unavailable, allow query
+
+    TickType_t now = xTaskGetTickCount();
+    TickType_t elapsed = now - s_last_query_tick;
+    TickType_t min_ticks = pdMS_TO_TICKS(s_query_interval_ms);
+
+    if (s_last_query_tick != 0 && elapsed < min_ticks) {
+        uint32_t remaining_ms = (uint32_t)(min_ticks - elapsed) * 1000 / configTICK_RATE_HZ;
+        ESP_LOGD(TAG, "Status query rate-limited: %u ms since last (need %u)",
+                 remaining_ms, s_query_interval_ms);
+        unlock_mutex();
+        return false;  // too soon
+    }
+
+    s_last_query_tick = now;
+    unlock_mutex();
+    return true;  // OK to query
+}
+
+/* ─── Send offline ASB (9 bytes) ────────────────────────────────── */
+
+// Send a fixed offline ASB frame to the BT client.
+// This is used when the printer is unreachable or doesn't respond.
+static void send_offline_asb(void) {
+    static const uint8_t offline_asb[STAR_ASB_LEN] = {
+        0x23, 0x86, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    // raw[2] bit 3 = 0x08 → offline flag set
+    bt_spp_send(offline_asb, OFFLINE_ASB_LEN);
 }
 
 /* ─── 9-byte Star ASB (Automatic Status Back) synthesis ─────────────
@@ -88,10 +216,15 @@ int star_translate_handle_dle_eot_response(const uint8_t *resp, int n) {
     /* Called when a generic printer returned a DLE EOT response.
      * We synthesize the 9-byte Star ASB frame the tablet expects. */
 
-    if (s_bridge_mode != GENERIC_MODE || !resp || n < 1) return -1;
+    if (!lock_mutex(100)) return -1;
+    star_bridge_mode_t mode = s_bridge_mode;
+    bool paper_present = s_paper_present;
+    unlock_mutex();
 
-    uint8_t asb[ASB_STATUS_LEN];
-    memset(asb, 0, ASB_STATUS_LEN);
+    if (mode != GENERIC_MODE || !resp || n < 1) return -1;
+
+    uint8_t asb[STAR_ASB_LEN];
+    memset(asb, 0, STAR_ASB_LEN);
 
     /* Parse the single-byte response (spec: 0xx1xx10b)
      * Bit 3 = offline status (most important for tablets) */
@@ -101,22 +234,21 @@ int star_translate_handle_dle_eot_response(const uint8_t *resp, int n) {
      * Byte 2: Cover Open(b5), Offline(b3), CompulsionSW(b2) */
     if (offline) asb[2] |= 0x08;  // bit 3 = offline
 
-    /* Byte 6: PaperPresent(b1=0x02) — assume paper present (false=out-of-paper)
-     * A real Star printer would check its own paper sensor.  We fake "paper present"
-     * since we can't read the generic printer's actual paper sensor state without
-     * querying it separately.  With RELAY_REAL_PAPER_PRESENT=1 in main.c, we relay
-     * the real value; here we default to present (0x02) so hold-print doesn't stall. */
-#if !RELAY_REAL_PAPER_PRESENT
-    asb[6] = 0x00;   // force paper present = false (legacy for hold-print)
-#else
-    asb[6] = 0x02;   // paper present (assume OK)
-#endif
+    /* Byte 6: PaperPresent(b1=0x02) — controlled by runtime config.
+     * Default: true (paper present) — prevents hold-print stalls when
+     * the generic printer's paper sensor isn't being queried.
+     * Set via star_bridge_set_paper_present() or NVS restore. */
+    if (paper_present) {
+        asb[6] = 0x02;   // paper present (assume OK)
+    } else {
+        asb[6] = 0x00;   // paper absent (legacy for hold-print)
+    }
 
     /* Byte 7: ETB counter — use main.c's counter (extern). */
     asb[7] = (uint8_t)etb_state;
 
     /* Send the synthesized 9-byte Star ASB to the BT client */
-    bt_spp_send(asb, ASB_STATUS_LEN);
+    bt_spp_send(asb, STAR_ASB_LEN);
 
     ESP_LOGD(TAG, "Synthesized Star ASB from DLE EOT 0x%02X → offline=%s",
              resp[0], offline ? "YES" : "no");
@@ -130,7 +262,7 @@ void star_translate_synthesize_model_info(uint8_t *out, uint16_t *out_len) {
     /* The Star SDK expects model info in a specific format:
      *  1B 23 2A 2C <model>Ver<fw_ver> 0A 00
      * Example: "1B 23 2A 2C TSP143IIW-UEVer1.0 0A 00" (22 bytes)
-     * 
+     *
      * We synthesize a compatible response using the local printer model:
      *  "1B 23 2A 2C XP-58-UEVer1.0 0A 00" (20 bytes)
      * or whatever model string is configured.
@@ -138,7 +270,15 @@ void star_translate_synthesize_model_info(uint8_t *out, uint16_t *out_len) {
 
     uint8_t prefix_marker[] = { 0x1B, 0x23, 0x2A, 0x2C };
     size_t prefix_len = sizeof(prefix_marker);
-    size_t mlen = strlen(s_printer_model);
+    const char *model;
+
+    if (!lock_mutex(100)) {
+        *out_len = 0;
+        return;
+    }
+    model = s_printer_model;
+    size_t mlen = strlen(model);
+    unlock_mutex();
 
     /* Star format: prefix + model name + "-UEVer1.0" + terminator (0A 00) */
     size_t suffix_len = sizeof("-UEVer1.0");
@@ -149,7 +289,7 @@ void star_translate_synthesize_model_info(uint8_t *out, uint16_t *out_len) {
     }
 
     memcpy(out, prefix_marker, prefix_len);
-    memcpy(out + prefix_len, s_printer_model, mlen);
+    memcpy(out + prefix_len, model, mlen);
 
     const char *suffix = "-UEVer1.0";
     memcpy(out + prefix_len + mlen, suffix, suffix_len);
@@ -169,10 +309,14 @@ int star_translate_handle_dle_dc4_response(const uint8_t *resp, int n, uint8_t q
      * n=2  = error cause (single byte, bits for cutter/overtemp/etc.)
      * Both have the 0xx1xx10b format (same as DLE EOT n=1). */
 
-    if (s_bridge_mode != GENERIC_MODE || !resp || n < 1) return -1;
+    if (!lock_mutex(100)) return -1;
+    star_bridge_mode_t mode = s_bridge_mode;
+    unlock_mutex();
 
-    uint8_t asb[ASB_STATUS_LEN];
-    memset(asb, 0, ASB_STATUS_LEN);
+    if (mode != GENERIC_MODE || !resp || n < 1) return -1;
+
+    uint8_t asb[STAR_ASB_LEN];
+    memset(asb, 0, STAR_ASB_LEN);
 
     /* Byte 2: offline bit (always present) */
     if (resp[0] & 0x08) asb[2] |= 0x08;
@@ -184,7 +328,7 @@ int star_translate_handle_dle_dc4_response(const uint8_t *resp, int n, uint8_t q
         if (resp[0] & 0x08) asb[5] |= 0x08;  /* bit 3 = paper empty */
     }
 
-    bt_spp_send(asb, ASB_STATUS_LEN);
+    bt_spp_send(asb, STAR_ASB_LEN);
     ESP_LOGD(TAG, "Synthesized Star ASB for DLE DC4 %02X → offline=%s paper_empty=%s",
              query_type, (resp[0] & 0x08) ? "yes" : "no",
              (query_type == 0x01 && (resp[0] & 0x08)) ? "yes" : "no");
@@ -192,9 +336,28 @@ int star_translate_handle_dle_dc4_response(const uint8_t *resp, int n, uint8_t q
     return 0;
 }
 
-/* ─── Query generic printer for status, synthesize Star ASB ────── */
+/* ─── Unified query function (deduplicated) ──────────────────────
 
-static int query_generic_for_status(uint8_t dle_n) {
+   This single function handles both DLE EOT and DLE DC4 queries:
+     • Connects to the printer
+     • Sends a DLE EOT n=1 probe
+     • Reads the single-byte response
+     • Synthesizes the appropriate 9-byte Star ASB
+
+   This replaces the previous duplicated query_generic_for_status()
+   and query_generic_for_dc4() functions.
+
+   Parameters:
+     query_type  = 0x01 → DLE EOT (general status)
+                   = 0x02 → DLE DC4 (paper-end / error cause)
+                   = 0x03..0x04 → DLE DC4 (forward or synthesize offline)
+
+   Returns:
+     0  = success (ASB already sent to BT client)
+    -1  = failure (printer unreachable, no response)
+*/
+
+static int query_generic_for_status(uint8_t query_type) {
     /* Connect to the generic printer, send DLE EOT n=1 (printer status query),
      * read single-byte response, and synthesize 9-byte Star ASB.
 
@@ -204,7 +367,24 @@ static int query_generic_for_status(uint8_t dle_n) {
 
      Returns 0 on success (already sent to BT client), -1 on failure. */
 
-    if (network_printer_connect() != 0) return -1;
+    // Fix #9: Rate-limit status queries to avoid flooding the printer.
+    if (!check_query_rate_limit()) {
+        return 0;  // rate-limited, but don't error — tablet already has cached ASB
+    }
+
+    // Check #10: Use cached printer availability before connecting.
+    if (!network_printer_available_flag()) {
+        ESP_LOGD(TAG, "Printer not available — skipping status query");
+        send_offline_asb();  // Fix #1: send offline ASB even when connect fails
+        return -1;
+    }
+
+    if (network_printer_connect() != 0) {
+        // Fix #1: Send offline ASB when connect fails (tablet gets response).
+        ESP_LOGW(TAG, "Printer connect failed for status query");
+        send_offline_asb();
+        return -1;
+    }
 
     /* Send DLE EOT n=1 to get printer status from generic ESC/POS printer.
      * Most Chinese printers reply with one status byte in 0xx1xx10b format. */
@@ -213,6 +393,7 @@ static int query_generic_for_status(uint8_t dle_n) {
     int sent = network_printer_send(probe, sizeof(probe));
     if (sent < 0) {
         network_printer_close();
+        send_offline_asb();  // Fix #1: send offline ASB on send failure
         return -1;
     }
 
@@ -230,42 +411,10 @@ static int query_generic_for_status(uint8_t dle_n) {
     } else {
         /* No response = printer unreachable or too slow.  Send offline ASB. */
         ESP_LOGW(TAG, "No response from generic printer for status query");
-        static const uint8_t offline_asb[] = { 0x23, 0x86, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-        bt_spp_send(offline_asb, ASB_STATUS_LEN);
+        send_offline_asb();  // Fix #1: send offline ASB on timeout
     }
 
     /* Close the session — tablet got its response (synthesized Star ASB). */
-    network_printer_close();
-    return 0;
-}
-
-/* ─── Query generic printer for DLE DC4 (paper-end / error cause) */
-
-static int query_generic_for_dc4(uint8_t query_type) {
-    /* Connect to generic printer, send DLE EOT n=1 (same as status query),
-     * read single-byte response, and synthesize 9-byte Star ASB for DC4 type. */
-
-    if (network_printer_connect() != 0) return -1;
-
-    uint8_t probe[] = { 0x10, 0x04, 0x01 };
-    int sent = network_printer_send(probe, sizeof(probe));
-    if (sent < 0) {
-        network_printer_close();
-        return -1;
-    }
-
-    /* Read single-byte response and handle as DC4 query type. */
-    uint8_t resp[16];
-    int n = network_printer_read(resp, sizeof(resp));
-
-    if (n >= 1) {
-        star_translate_handle_dle_dc4_response(resp, n, query_type);
-    } else {
-        /* No response = offline.  Send offline Star ASB. */
-        static const uint8_t offline_asb[] = { 0x23, 0x86, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-        bt_spp_send(offline_asb, ASB_STATUS_LEN);
-    }
-
     network_printer_close();
     return 0;
 }
@@ -278,6 +427,18 @@ static int translate_star_command(const uint8_t *data, uint16_t len) {
      * Only active in GENERIC_MODE; returns 0 in STARLINE_MODE. */
 
     if (len < 2 || s_bridge_mode == STARLINE_MODE) return 0;
+
+    /* ── DLE ENQ (error recovery) — 10 05 n ────────────────────
+     * Star tablets send DLE ENQ to recover from errors.
+     * Generic ESC/POS printers don't understand it — just forward
+     * it harmlessly.  (Fix #7: handle explicitly instead of silently
+     * passing through.) */
+
+    if (len >= 3 && data[0] == 0x10 && data[1] == 0x05) {
+        uint8_t n = data[2];
+        ESP_LOGD(TAG, "Forwarding: DLE ENQ (error recovery), n=%d", n);
+        return -(int)(3 + n);  /* forward: 3 header bytes + n param bytes */
+    }
 
     /* ── Star ASB enable/disable (ESC GS a = 1B 17 61 n) ──────────
      * Generic ESC/POS printers don't use ASB (automatic status back).
@@ -339,7 +500,13 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
        • Model info = not a native command (Star proprietary only) → we synthesize it
     */
 
-    if (!data || len == 0 || s_bridge_mode == STARLINE_MODE) return 0;
+    if (!data || len == 0) return 0;
+
+    // Quick check: skip translation in STARLINE_MODE.
+    {
+        star_bridge_mode_t mode = star_bridge_get_mode();
+        if (mode == STARLINE_MODE) return 0;
+    }
 
     /* ── 1. Strip / handle Star proprietary commands (no ESC/OS equiv.) */
     int consumed = translate_star_command(data, len);
@@ -371,22 +538,25 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
             return -3;  /* pass 3 bytes to WiFi printer (generic printers may handle) */
         }
 
-        /* ── DLE DC4 n (10 18 01/02) — paper-end / error cause
-         *    Same as DLE EOT: query printer, get single-byte response,
-         *    synthesize Star ASB.  DLE DC4 is used for paper-end (n=1)
-         *    and error cause (n=2) on serial/parallel interface printers. */
+        /* ── DLE DC4 n (10 18 01/02/03/04) — paper-end / error cause
+         *    DLE DC4 is used for paper-end (n=1) and error cause (n=2)
+         *    on serial/parallel interface printers.  n=3,4 are forwarded
+         *    to the printer (generic printers may not understand them).
+         *    (Fix #8: handle n=3,4 explicitly instead of silently
+         *    returning -3.) */
 
         if (data[0] == 0x10 && data[1] == 0x18) {
             uint8_t n = data[2];
 
             if (n == 0x01 || n == 0x02) {
                 /* Query printer, synthesize Star ASB for DC4 query type. */
-                query_generic_for_dc4(n);
+                query_generic_for_status(n);
                 ESP_LOGD(TAG, "Handled DLE DC4 n=%d → synthesized Star ASB", n);
                 return 3;  /* consume 3 bytes */
             }
 
-            /* Unknown DLE DC4 type — forward to printer. */
+            // Fix #8: Handle DLE DC4 n=3,4 by forwarding to printer.
+            ESP_LOGD(TAG, "Forwarding: DLE DC4 n=%d (unsupported by generic printers)", n);
             return -3;  /* pass 3 bytes to WiFi printer */
         }
 
@@ -415,8 +585,8 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
          *    model info response using the configured printer model string. */
 
         if (data[0] == 0x1B && data[1] == 0x23 && data[2] == 0x2A) {
-            uint8_t model_buf[MODEL_INFO_MAX_SIZE];
-            uint16_t model_len = MODEL_INFO_MAX_SIZE;
+            uint8_t model_buf[STAR_MODEL_INFO_MAX_SIZE];
+            uint16_t model_len = STAR_MODEL_INFO_MAX_SIZE;
 
             star_translate_synthesize_model_info(model_buf, &model_len);
 
@@ -455,7 +625,7 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
     }
 
     /* ── 3. Unknown Star command — pass through (generic ESC/POS data) */
-    /*    Standard ESC/OS commands (text, barcodes, cut/feed) are not Star-specific.
+    /*    Standard ESC/POS commands (text, barcodes, cut/feed) are not Star-specific.
      *    They look like normal ESC/POS data and should be forwarded to the printer. */
 
     return consumed;
