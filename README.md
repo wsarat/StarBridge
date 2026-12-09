@@ -80,6 +80,10 @@ If no SSID is saved (first boot) or the setup button is held at boot, the ESP32 
 
 ### Pages / Actions
 
+- **Status** — printer reachability, last status reported to the tablet (cover open, paper empty, ...), Bluetooth/WiFi state; refreshes every 3 s
+- **Print test page** — sends a short plain-text receipt straight to the printer (no tablet needed). Note: raster-only printers may not print plain text
+- **Recent print jobs** — last 20 jobs with result (printed / not confirmed / printer error / printer offline); download the raw bytes the tablet sent for the last job (first 8 KB) for troubleshooting
+
 - **Settings** — Configure printer MAC/IP/port and WiFi SSID/password (changing WiFi credentials reboots the bridge to apply them)
 - **Printer Type** — Star passthrough or generic ESC/POS translation; for generic mode, the model name reported to the tablet, paper-present reporting and the status-query rate limit
 - **Scan Network** — Scan the LAN for printers on port 9100; click a row to auto-fill printer fields

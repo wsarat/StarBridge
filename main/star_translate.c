@@ -33,7 +33,7 @@ Written for the StarBridge ESP32 firmware.  Handles: DoorDash, GrubHub, Square t
 
 #include "star_translate.h"
 #include "wifi_client.h"      // network_printer_* API (connect, send, read, close)
-#include "bt_spp_server.h"    // bt_spp_send()
+#include "client_io.h"        // client_send(), client_send_status()
 
 /* Forward declarations for symbols defined in main.c */
 extern uint8_t etb_state;  // ETB counter from main.c (used in ASB synthesis)
@@ -204,7 +204,7 @@ static uint8_t encode_etb(uint8_t c) {
 static void send_asb(const uint8_t *asb) {
     memcpy(s_last_asb, asb, STAR_ASB_LEN);
     s_have_last_asb = true;
-    bt_spp_send(asb, STAR_ASB_LEN);
+    client_send_status(asb);
 }
 
 /* ─── Send offline ASB (9 bytes) ────────────────────────────────── */
@@ -591,7 +591,7 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
             star_translate_synthesize_model_info(model_buf, &model_len);
 
             if (model_len > 0) {
-                bt_spp_send(model_buf, model_len);
+                client_send(model_buf, model_len);
                 ESP_LOGD(TAG, "Synthesized Star model info: %.*s", (int)model_len - 4,
                          model_buf + 4);
             }
@@ -618,7 +618,7 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
 
             /* Forward to printer for real response if available, else fake it */
             uint8_t resp[] = { 0x1B, 0x1D, 0x03, 0x05, 0x02, width_mm, width_mm, 0x00 };
-            bt_spp_send(resp, sizeof(resp));
+            client_send(resp, sizeof(resp));
 
             return 6;  /* consume 6 bytes */
         }

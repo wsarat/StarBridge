@@ -19,6 +19,12 @@
 #include "nvs_settings.h"
 #include "star_translate.h"
 #include "wifi_client.h"
+#include "bt_spp_server.h"
+#include "job_log.h"
+#include "esp_wifi.h"
+#include "esp_timer.h"
+#include "esp_app_desc.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG = "httpd";
 
@@ -376,6 +382,108 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// ─── Status / test print / job log ──────────────────────────────────
+
+static esp_err_t api_status_get_handler(httpd_req_t *req) {
+    load_settings();
+    char buf[1024];
+    size_t pos = 0;
+#define OUT(...) do { int n_ = snprintf(buf + pos, sizeof(buf) - pos, __VA_ARGS__); \
+                      if (n_ > 0) pos += ((size_t)n_ < sizeof(buf) - pos) ? (size_t)n_ : sizeof(buf) - pos - 1; } while (0)
+
+    OUT("{\"hostname\":\"%s\",\"firmware\":\"%s\",\"uptime_s\":%u,"
+        "\"free_heap\":%u,\"min_free_heap\":%u,\"setup_mode\":%s,",
+        wifi_get_hostname(), esp_app_get_description()->version,
+        (unsigned)(esp_timer_get_time() / 1000000),
+        (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+        wifi_is_setup_mode() ? "true" : "false");
+
+    // WiFi
+    char ip[16] = "";
+    esp_netif_t *netif = wifi_get_sta_netif();
+    esp_netif_ip_info_t ip_info;
+    if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr) {
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ip_info.ip));
+    }
+    wifi_ap_record_t ap;
+    int rssi = 0;
+    if (wifi_is_connected() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
+    char esc_ssid[72];
+    json_esc(s_current_settings.wifi_ssid, esc_ssid, sizeof(esc_ssid));
+    OUT("\"wifi\":{\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d},",
+        wifi_is_connected() ? "true" : "false", esc_ssid, ip, rssi);
+
+    // Printer
+    OUT("\"printer\":{\"ip\":\"%s\",\"port\":%u,\"available\":%s,\"session_open\":%s,"
+        "\"mode\":%u},",
+        s_current_settings.printer_ip, (unsigned)s_current_settings.printer_port,
+        network_printer_available_flag() ? "true" : "false",
+        network_printer_is_connected() ? "true" : "false",
+        (unsigned)s_current_settings.bridge_mode);
+
+    // Bluetooth
+    char client[18] = "";
+    const uint8_t *m = bt_spp_get_client_mac();
+    if (m) settings_mac_to_str(m, client, sizeof(client));
+    OUT("\"bt\":{\"name\":\"%s\",\"ready\":%s,\"connected\":%s,\"client\":\"%s\"},",
+        bt_get_printer_name(), bt_spp_is_ready() ? "true" : "false",
+        bt_spp_is_connected() ? "true" : "false", client);
+
+    // Last status reply sent to a client
+    uint8_t asb[9];
+    uint32_t age;
+    if (job_log_last_status(asb, &age)) {
+        char text[128];
+        job_log_describe_asb(asb, text, sizeof(text));
+        OUT("\"last_status\":{\"age_s\":%u,\"text\":\"%s\",\"error\":%s,"
+            "\"raw\":\"%02X %02X %02X %02X %02X %02X %02X %02X %02X\"}}\n",
+            (unsigned)age, text, job_log_asb_has_error(asb) ? "true" : "false",
+            asb[0], asb[1], asb[2], asb[3], asb[4], asb[5], asb[6], asb[7], asb[8]);
+    } else {
+        OUT("\"last_status\":null}\n");
+    }
+#undef OUT
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, buf, pos);
+    return ESP_OK;
+}
+
+static esp_err_t api_test_print_post_handler(httpd_req_t *req) {
+    int rc = network_printer_test_print();
+    if (rc == -1) return json_error(req, "printer offline");
+    if (rc != 0) return json_error(req, "sending to the printer failed");
+    const char *resp = "{\"status\":\"ok\"}\n";
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, strlen(resp));
+    return ESP_OK;
+}
+
+static esp_err_t api_jobs_get_handler(httpd_req_t *req) {
+    const size_t size = 6144;
+    char *buf = malloc(size);
+    if (!buf) return json_error(req, "out of memory");
+    int n = job_log_jobs_json(buf, size);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, buf, n);
+    free(buf);
+    return ESP_OK;
+}
+
+// Raw bytes the client sent for the last logged job (first 8 KB).
+static esp_err_t api_capture_get_handler(httpd_req_t *req) {
+    size_t len;
+    uint8_t *data = job_log_capture_copy(&len);
+    if (!data) {
+        httpd_resp_set_status(req, "404 Not Found");
+        return json_error(req, "no capture yet");
+    }
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"last-job.bin\"");
+    httpd_resp_send(req, (const char *)data, len);
+    free(data);
+    return ESP_OK;
+}
+
 static esp_err_t api_scan_post_handler(httpd_req_t *req) {
     start_scan();
     char resp[] = "{\"status\":\"started\"}\n";
@@ -459,11 +567,35 @@ static const char s_index_html[] =
 "select{width:100%;padding:10px 12px;border:1px solid #ccc;border-radius:6px;font-size:.95rem;margin-bottom:12px;background:#fff}"
 ".check{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:.9rem}"
 "h2{font-size:1.05rem;margin-bottom:12px}"
+".kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;font-size:.88rem}"
+".kv dt{color:#666}.kv dd{margin:0}"
+".dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#9ca3af}"
+".dot.ok{background:#10b981}.dot.bad{background:#ef4444}.dot.warn{background:#f59e0b}"
+"table{width:100%;border-collapse:collapse;font-size:.8rem}"
+"th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #f0f0f0;vertical-align:top}"
+"th{color:#666;font-weight:600}"
+".r-ok{color:#065f46}.r-bad{color:#991b1b}.r-warn{color:#92400e}"
+".muted{color:#888;font-size:.8rem}"
 "</style>"
 "</head>"
 "<body>"
 "<h1>Star TSP Bridge</h1>"
-"<p class='sub'>ESP32 BT-to-WiFi Printer Bridge — Configuration</p>"
+"<p class='sub' id='sub'>ESP32 BT-to-WiFi Printer Bridge</p>"
+
+"<div class='card'>"
+"<h2>Status</h2>"
+"<dl class='kv' id='status'><dt>Loading...</dt><dd></dd></dl>"
+"<div class='btn-group'>"
+"<button class='btn btn-primary' id='testBtn' onclick='testPrint()'>Print test page</button>"
+"</div>"
+"<div id='testStatus' class='status'></div>"
+"</div>"
+
+"<div class='card'>"
+"<h2>Recent print jobs</h2>"
+"<div id='jobs' class='muted'>Loading...</div>"
+"<p class='muted' id='jobFoot' style='margin-top:8px'></p>"
+"</div>"
 
 "<div class='card'>"
 "<h2>Printer Settings</h2>"
@@ -624,7 +756,54 @@ static const char s_index_html[] =
 "lines.forEach(t=>{const p=document.createElement('div');p.textContent=t;div.appendChild(p)});"
 "}"
 
-"loadSettings();loadInfo();"
+"const esc=s=>String(s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));"
+"function dot(c){return '<span class=\"dot '+c+'\"></span>'}"
+"function ago(s){if(s<60)return s+' s';if(s<3600)return Math.floor(s/60)+' min';return Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min'}"
+
+"async function loadStatus(){"
+"const d=await api('/api/status');if(d.error)return;"
+"document.getElementById('sub').textContent=d.hostname+' \u00b7 firmware '+d.firmware;"
+"const p=d.printer,w=d.wifi,b=d.bt,ls=d.last_status;"
+"const rows=["
+"['Printer',dot(p.available?'ok':'bad')+(p.available?'reachable':'not reachable')+' \u00b7 '+esc(p.ip||'(not set)')+':'+p.port+(p.session_open?' \u00b7 printing':'')],"
+"['Mode',p.mode==1?'Generic ESC/POS':'Star'],"
+"['Last status',ls?dot(ls.error?'bad':'ok')+esc(ls.text)+' <span class=\"muted\">('+ago(ls.age_s)+' ago)</span>':'<span class=\"muted\">none yet</span>'],"
+"['Bluetooth',dot(b.connected?'ok':(b.ready?'warn':'bad'))+(b.connected?'connected '+esc(b.client):(b.ready?'waiting for tablet':'starting'))+' \u00b7 '+esc(b.name)],"
+"['WiFi',d.setup_mode?'setup mode (access point)':dot(w.connected?'ok':'bad')+(w.connected?esc(w.ssid)+' \u00b7 '+w.ip+' \u00b7 '+w.rssi+' dBm':'not connected')],"
+"['Uptime',ago(d.uptime_s)+' \u00b7 free RAM '+Math.round(d.free_heap/1024)+' KB']"
+"];"
+"document.getElementById('status').innerHTML=rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('');"
+"}"
+
+"async function loadJobs(){"
+"const d=await api('/api/jobs');if(d.error)return;"
+"const el=document.getElementById('jobs');"
+"if(!d.jobs.length){el.innerHTML='No print jobs since the bridge started.';}"
+"else{"
+"const now=Date.now();"
+"const cls=r=>r==='printed'?'r-ok':(r.indexOf('sent')===0?'r-warn':'r-bad');"
+"el.innerHTML='<table><tr><th>Time</th><th>From</th><th>Size</th><th>Result</th></tr>'+"
+"d.jobs.map(j=>{const t=new Date(now-(d.uptime_s-j.start_s)*1000);"
+"return '<tr><td>'+t.toLocaleTimeString()+'</td><td>'+esc(j.source)+' '+esc(j.client)+'</td>'+"
+"'<td>'+(j.fwd/1024).toFixed(1)+' KB</td>'+"
+"'<td class=\"'+cls(j.result)+'\">'+esc(j.result)+(j.status!=='-'&&j.status!=='ok'?' \u00b7 '+esc(j.status):'')+'</td></tr>'}).join('')+'</table>';"
+"}"
+"document.getElementById('jobFoot').innerHTML=d.total_jobs+' jobs, '+d.polls+' status polls since start'+"
+"(d.capture_bytes?' \u00b7 <a href=\"/api/capture\">download raw data of last job</a> ('+(d.capture_bytes/1024).toFixed(1)+' KB)':'');"
+"}"
+
+"async function testPrint(){"
+"const btn=document.getElementById('testBtn'),st=document.getElementById('testStatus');"
+"btn.disabled=true;st.className='status info';st.textContent='Sending test page...';st.style.display='';"
+"const d=await api('/api/test_print',{method:'POST'});"
+"btn.disabled=false;"
+"if(d.status==='ok'){st.className='status ok';st.textContent='Test page sent to the printer.'}"
+"else{st.className='status err';st.textContent='Test print failed: '+(d.error||'unknown')}"
+"setTimeout(()=>st.style.display='none',6000);"
+"}"
+
+"loadSettings();loadInfo();loadStatus();loadJobs();"
+"setInterval(()=>{loadStatus();loadJobs()},3000);"
 "</script>"
 "</body></html>";
 
@@ -666,6 +845,19 @@ static const httpd_uri_t uri_scan_get = {
     .handler = api_scan_get_handler,
 };
 
+static const httpd_uri_t uri_status = {
+    .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get_handler,
+};
+static const httpd_uri_t uri_test_print = {
+    .uri = "/api/test_print", .method = HTTP_POST, .handler = api_test_print_post_handler,
+};
+static const httpd_uri_t uri_jobs = {
+    .uri = "/api/jobs", .method = HTTP_GET, .handler = api_jobs_get_handler,
+};
+static const httpd_uri_t uri_capture = {
+    .uri = "/api/capture", .method = HTTP_GET, .handler = api_capture_get_handler,
+};
+
 static const httpd_uri_t uri_reset = {
     .uri = "/api/reset",
     .method = HTTP_POST,
@@ -680,7 +872,8 @@ void http_server_start(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 9;
+    config.max_uri_handlers = 20;
+    config.stack_size = 8192;   // status/settings handlers keep ~1-2 KB buffers
     config.max_open_sockets = 4;
 
     if (httpd_start(&s_server, &config) != ESP_OK) {
@@ -694,6 +887,10 @@ void http_server_start(void) {
     httpd_register_uri_handler(s_server, &uri_scan_post);
     httpd_register_uri_handler(s_server, &uri_scan_get);
     httpd_register_uri_handler(s_server, &uri_reset);
+    httpd_register_uri_handler(s_server, &uri_status);
+    httpd_register_uri_handler(s_server, &uri_test_print);
+    httpd_register_uri_handler(s_server, &uri_jobs);
+    httpd_register_uri_handler(s_server, &uri_capture);
 
     ESP_LOGI(TAG, "HTTP server started on port 80");
 }

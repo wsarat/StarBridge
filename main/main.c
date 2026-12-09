@@ -12,6 +12,8 @@
 #include "http_server.h"
 #include "star_translate.h"
 #include "led_status.h"
+#include "job_log.h"
+#include "client_io.h"
 #include "esp_netif.h"
 #include "driver/gpio.h"
 
@@ -21,6 +23,19 @@
 #endif
 
 static const char *TAG = "main";
+
+/* ── Reply channel (see client_io.h) ──────────────────────────────── */
+// Set by whoever is processing a buffer; defaults to the BT tablet.
+static client_send_fn s_client_send = bt_spp_send;
+
+int client_send(const uint8_t *data, uint16_t len) {
+    return s_client_send ? s_client_send(data, len) : -1;
+}
+
+void client_send_status(const uint8_t *asb) {
+    job_log_note_status(asb);
+    client_send(asb, 9);
+}
 
 static void log_hex(const char *prefix, const uint8_t *data, uint16_t len) {
     char hex_buf[512];
@@ -233,7 +248,7 @@ static int query_printer_asb(void) {
         asb[6] &= (uint8_t)~0x02;   // clear PaperPresent — see switch above
 #endif
         log_hex("PRINTER_ASB", asb, ASB_STATUS_LEN);
-        bt_spp_send(asb, ASB_STATUS_LEN);
+        client_send_status(asb);
         ESP_LOGI(TAG, "  Relayed real ASB from printer");
         return 0;
     }
@@ -259,7 +274,7 @@ static void send_printer_offline_asb(void) {
         0x23, 0x86, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
     log_hex("PRINTER_OFFLINE_ASB", offline_asb, sizeof(offline_asb));
-    bt_spp_send(offline_asb, sizeof(offline_asb));
+    client_send_status(offline_asb);
 }
 
 /* Lazy connect -> forward.  The session is left OPEN on purpose: one receipt
@@ -289,6 +304,7 @@ static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
     // data piles up and is dropped.  Rediscovery runs in status_check_task.
     if (!network_printer_is_connected() && !network_printer_available_flag()) {
         ESP_LOGW(TAG, "Printer offline (probe) - not forwarding %d bytes", len);
+        job_log_note_forward(len, false);
         report_offline_once();
         return false;
     }
@@ -298,6 +314,7 @@ static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
         if (network_printer_connect() != 0) {
             network_printer_unlock();
             ESP_LOGE(TAG, "Network printer unavailable - reporting offline to BT client");
+            job_log_note_forward(len, false);
             report_offline_once();
             return false;
         }
@@ -310,10 +327,12 @@ static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
     network_printer_unlock();
     if (sent < 0) {
         ESP_LOGE(TAG, "Failed to forward %d bytes - reporting offline to BT client", len);
+        job_log_note_forward(len, false);
         report_offline_once();
         return false;
     }
 
+    job_log_note_forward((uint16_t)sent, true);
     ESP_LOGI(TAG, "Forwarded %d bytes to network printer", sent);
     return true;
 }
@@ -418,7 +437,7 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
             // Response: 1B 1D 03 s n1 n2 etb_state 00
             ESP_LOGI(TAG, "Local: ESC GS ETX s=%d → ETX response", s);
             uint8_t resp[] = {0x1B, 0x1D, 0x03, s, n1, n2, etb_state, 0x00};
-            bt_spp_send(resp, sizeof(resp));
+            client_send(resp, sizeof(resp));
             return 6;
 
         } else if (s == 0x05 && n1 == 0x02) {
@@ -426,7 +445,7 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
             // Response: 1B 1D 03 05 02 n2 n2 00
             ESP_LOGI(TAG, "Local: ESC GS ETX s=5 n1=2 → paper width");
             uint8_t resp[] = {0x1B, 0x1D, 0x03, 0x05, 0x02, n2, n2, 0x00};
-            bt_spp_send(resp, sizeof(resp));
+            client_send(resp, sizeof(resp));
             return 6;
 
         } else if (s == 0x03) {
@@ -445,7 +464,7 @@ static int try_handle_locally(const uint8_t *data, uint16_t len) {
     // App sends: 1B 23 2A 0A 00 (5 bytes)
     if (len >= 3 && data[0] == 0x1B && data[1] == 0x23 && data[2] == 0x2A) {
         ESP_LOGI(TAG, "Local: ESC # * → model info (%d bytes)", model_info_response_len);
-        bt_spp_send(model_info_response, model_info_response_len);
+        client_send(model_info_response, model_info_response_len);
         if (len >= 5) return 5;
         return 3;
     }
@@ -581,6 +600,8 @@ static void status_check_task(void *arg) {
         }
         network_printer_unlock();
 
+        job_log_tick();   // close the current job once it has gone idle
+
         if (since_rediscover < REDISCOVER_INTERVAL_S) since_rediscover++;
 
         // Every 5 s: lightweight availability probe.
@@ -701,6 +722,12 @@ static void bt_receive_task(void *arg) {
     while (1) {
         if (bt_spp_receive(&data, &len, 20) == 0 && data) {
             log_hex("BT_RX", data, len);
+            {
+                char mac_str[18] = "";
+                const uint8_t *m = bt_spp_get_client_mac();
+                if (m) settings_mac_to_str(m, mac_str, sizeof(mac_str));
+                job_log_note_rx("BT", mac_str, data, len);
+            }
             holding_tail = false;   // new bytes: re-parse on the next idle gap
 
             if (buf_len + len > BUF_SIZE) {
@@ -746,6 +773,7 @@ void app_main(void) {
     // Initialize NVS settings and model cache
     settings_init();
     nvs_model_init();
+    job_log_init();
 
     // Load and show settings (includes bridge mode + model for generic support)
     settings_t settings;

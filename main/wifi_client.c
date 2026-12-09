@@ -18,6 +18,8 @@
 #include "wifi_client.h"
 #include "nvs_settings.h"
 #include "star_translate.h"   // star_bridge_get_mode() for the scan filter
+#include "esp_mac.h"
+#include "esp_app_desc.h"
 #include <sys/poll.h>
 #include <sys/select.h>
 #include <stdbool.h>
@@ -73,6 +75,22 @@ static volatile int s_retry_count = 0;
 /* Forward declarations for session idle-tracking (defined further down). */
 void network_printer_touch(void);
 bool network_printer_session_idle_expired(void);
+
+// "StarBridge-XXXX" from the last two bytes of the factory (eFuse) MAC, so
+// every bridge gets a stable, distinct name.  Used for DHCP, mDNS and the UI.
+static char s_hostname[24] = "";
+
+const char *wifi_get_hostname(void) {
+    if (!s_hostname[0]) {
+        uint8_t mac[6] = {0};
+        if (esp_efuse_mac_get_default(mac) == ESP_OK) {
+            snprintf(s_hostname, sizeof(s_hostname), "StarBridge-%02X%02X", mac[4], mac[5]);
+        } else {
+            snprintf(s_hostname, sizeof(s_hostname), "StarBridge");
+        }
+    }
+    return s_hostname;
+}
 
 esp_netif_t *wifi_get_sta_netif(void) {
     return s_sta_netif;
@@ -160,6 +178,8 @@ void wifi_init_sta(void) {
     ESP_LOGI(TAG, "Initializing WiFi STA...");
     wifi_common_init();
     s_sta_netif = esp_netif_create_default_wifi_sta();
+    // DHCP hostname: many routers then resolve it by name, too.
+    esp_netif_set_hostname(s_sta_netif, wifi_get_hostname());
 
     wifi_config_t wifi_config = {
         .sta = {
@@ -811,6 +831,58 @@ bool network_printer_is_available(void) {
         ESP_LOGD(TAG, "Network printer probe: alive, no status reply (n=%d)", n);
     }
     return ok;
+}
+
+// ── Test print (web UI) ──────────────────────────────────────────
+// Sends a short plain-text receipt.  Holds the session lock throughout so
+// it can't interleave with a job from the tablet.
+int network_printer_test_print(void) {
+    if (!network_printer_available_flag()) return -1;
+
+    settings_t s;
+    settings_load(&s);
+    bool generic = (star_bridge_get_mode() == GENERIC_MODE);
+
+    char text[384];
+    int n = snprintf(text, sizeof(text),
+        "StarBridge test print\n"
+        "------------------------------\n"
+        "Bridge:   %s\n"
+        "Firmware: %s\n"
+        "Mode:     %s\n"
+        "Printer:  %s:%u\n"
+        "\n"
+        "If you can read this, the bridge\n"
+        "can reach the printer.\n"
+        "\n\n\n",
+        wifi_get_hostname(), esp_app_get_description()->version,
+        generic ? "Generic ESC/POS" : "Star", s.printer_ip, (unsigned)s.printer_port);
+    if (n < 0 || n >= (int)sizeof(text)) n = (int)sizeof(text) - 1;
+
+    static const uint8_t init[] = { 0x1B, 0x40 };                    // ESC @
+    static const uint8_t cut_star[] = { 0x1B, 0x64, 0x03 };          // ESC d 3: feed + partial cut
+    static const uint8_t cut_escpos[] = { 0x1D, 0x56, 0x42, 0x03 };  // GS V 66 3: feed + cut
+
+    network_printer_lock();
+    bool opened = false;
+    if (printer_sock < 0) {
+        if (network_printer_connect() != 0) {
+            network_printer_unlock();
+            return -1;
+        }
+        opened = true;
+    }
+    int rc = 0;
+    if (network_printer_send(init, sizeof(init)) < 0 ||
+        network_printer_send((const uint8_t *)text, (uint16_t)n) < 0 ||
+        (generic ? network_printer_send(cut_escpos, sizeof(cut_escpos))
+                 : network_printer_send(cut_star, sizeof(cut_star))) < 0) {
+        rc = -2;
+    }
+    if (opened) network_printer_close();
+    network_printer_unlock();
+    ESP_LOGI(TAG, "Test print %s", rc == 0 ? "sent" : "failed");
+    return rc;
 }
 
 // ── Background rediscovery (status task) ─────────────────────────

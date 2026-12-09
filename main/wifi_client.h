@@ -17,6 +17,7 @@
 void wifi_init_sta(void);
 void wifi_init_ap(void);
 bool wifi_is_setup_mode(void);
+const char *wifi_get_hostname(void);   // "StarBridge-XXXX" (last 2 MAC bytes)
 bool wifi_is_connected(void);    // STA has an IP
 bool wifi_is_connecting(void);   // STA still trying (first WIFI_MAX_RETRY attempts)
 esp_netif_t *wifi_get_sta_netif(void);
@@ -27,6 +28,10 @@ esp_netif_t *wifi_get_sta_netif(void);
 // to make a multi-step sequence (check -> connect -> send -> read) atomic.
 void network_printer_lock(void);
 void network_printer_unlock(void);
+
+// Send a plain-text test receipt.  0 = sent, -1 = printer offline,
+// -2 = send failed.
+int  network_printer_test_print(void);
 
 // Find the printer by its saved MAC and update the cached IP; with no MAC
 // saved, adopt the only printer found on the subnet.  Slow (subnet scan);
