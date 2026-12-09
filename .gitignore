@@ -4,3 +4,4 @@ sdkconfig.old
 
 # Research reference materials (manuals, SDK docs, reverse-engineering notes)
 ref/
+managed_components/

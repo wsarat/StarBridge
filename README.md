@@ -74,7 +74,7 @@ WiFi credentials and printer settings are configured through the web UI — no n
 
 ## Web Interface
 
-If WiFi is already configured, open `http://<esp32-ip>/` in a browser.
+If WiFi is already configured, open `http://starbridge-xxxx.local/` (mDNS) or `http://<esp32-ip>/` in a browser. `XXXX` is the last 4 hex digits of the board's MAC address; the bridge also registers `StarBridge-XXXX` as its DHCP hostname, and shows its name at the top of the web page.
 
 If no SSID is saved (first boot) or the setup button is held at boot, the ESP32 starts an open AP with SSID `StarBridge-Setup` (configurable) at `192.168.4.1`. Connect to it and navigate to `http://192.168.4.1/` to configure WiFi credentials.
 

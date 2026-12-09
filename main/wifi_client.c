@@ -20,6 +20,7 @@
 #include "star_translate.h"   // star_bridge_get_mode() for the scan filter
 #include "esp_mac.h"
 #include "esp_app_desc.h"
+#include "mdns.h"
 #include <sys/poll.h>
 #include <sys/select.h>
 #include <stdbool.h>
@@ -150,6 +151,20 @@ static void wifi_common_init(void) {
                                                         &event_handler, NULL, &instance_got_ip));
 }
 
+// mDNS: reachable as <hostname>.local (e.g. starbridge-a1b2.local) in both
+// STA and setup (AP) mode, and advertised as an HTTP service.
+static void mdns_start(void) {
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    mdns_hostname_set(wifi_get_hostname());
+    mdns_instance_name_set(wifi_get_hostname());
+    mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+    ESP_LOGI(TAG, "mDNS: http://%s.local/", wifi_get_hostname());
+}
+
 void wifi_init_ap(void) {
     s_setup_mode = true;
     wifi_common_init();
@@ -169,6 +184,7 @@ void wifi_init_ap(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "AP mode started, SSID: %s, IP: 192.168.4.1", CONFIG_AP_SSID);
+    mdns_start();
 }
 
 void wifi_init_sta(void) {
@@ -196,6 +212,7 @@ void wifi_init_sta(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "WiFi STA mode started, connecting to SSID: %s", s.wifi_ssid);
+    mdns_start();
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                                            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
