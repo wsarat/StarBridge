@@ -25,6 +25,7 @@
 #include "esp_timer.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#include "mbedtls/base64.h"
 
 static const char *TAG = "httpd";
 
@@ -124,7 +125,52 @@ static const char *json_esc(const char *s, char *out, size_t outlen) {
     return out;
 }
 
+// ─── Admin password (HTTP Basic auth) ───────────────────────────────
+// When a password is set, every page and API call needs it (any user name).
+// Setup (AP) mode is exempt: it can only be entered with physical access
+// (setup button at power-on, or no WiFi configured), which is also how a
+// forgotten password is recovered (setup mode → Reset Settings).
+static bool authorized(httpd_req_t *req) {
+    if (wifi_is_setup_mode() || !settings_admin_is_set()) return true;
+
+    char hdr[192];
+    size_t hlen = httpd_req_get_hdr_value_len(req, "Authorization");
+    if (hlen == 0) return false;   // browser's first try: no delay
+    bool ok = false;
+    if (hlen < sizeof(hdr) &&
+        httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) == ESP_OK &&
+        strncmp(hdr, "Basic ", 6) == 0) {
+        unsigned char dec[144];
+        size_t dlen = 0;
+        if (mbedtls_base64_decode(dec, sizeof(dec) - 1, &dlen,
+                                  (const unsigned char *)hdr + 6, strlen(hdr + 6)) == 0) {
+            dec[dlen] = 0;
+            char *colon = strchr((char *)dec, ':');
+            ok = colon && settings_admin_check(colon + 1);
+            memset(dec, 0, sizeof(dec));
+        }
+    }
+    memset(hdr, 0, sizeof(hdr));
+    if (!ok) {
+        ESP_LOGW(TAG, "Wrong admin password for %s", req->uri);
+        vTaskDelay(pdMS_TO_TICKS(1000));   // slow down guessing
+    }
+    return ok;
+}
+
+static esp_err_t send_unauthorized(httpd_req_t *req) {
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"StarBridge\", charset=\"UTF-8\"");
+    httpd_resp_set_type(req, "application/json");
+    const char *msg = "{\"error\":\"password required\"}\n";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_OK;
+}
+
+#define REQUIRE_AUTH(req) do { if (!authorized(req)) return send_unauthorized(req); } while (0)
+
 static esp_err_t api_settings_get_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     // Re-read NVS: wifi_client updates the printer IP/MAC when it
     // rediscovers the printer, so the boot-time copy may be stale.
     load_settings();
@@ -265,6 +311,7 @@ static bool json_get_bool(const char *json, const char *key, bool *out) {
 }
 
 static esp_err_t api_settings_put_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     // Handlers run one at a time on the httpd task, so a static buffer is
     // safe and keeps it off the task stack.
     static char content[1024];
@@ -385,6 +432,7 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
 // ─── Status / test print / job log ──────────────────────────────────
 
 static esp_err_t api_status_get_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     load_settings();
     char buf[1024];
     size_t pos = 0;
@@ -392,11 +440,12 @@ static esp_err_t api_status_get_handler(httpd_req_t *req) {
                       if (n_ > 0) pos += ((size_t)n_ < sizeof(buf) - pos) ? (size_t)n_ : sizeof(buf) - pos - 1; } while (0)
 
     OUT("{\"hostname\":\"%s\",\"firmware\":\"%s\",\"uptime_s\":%u,"
-        "\"free_heap\":%u,\"min_free_heap\":%u,\"setup_mode\":%s,",
+        "\"free_heap\":%u,\"min_free_heap\":%u,\"setup_mode\":%s,\"password_set\":%s,",
         wifi_get_hostname(), esp_app_get_description()->version,
         (unsigned)(esp_timer_get_time() / 1000000),
         (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
-        wifi_is_setup_mode() ? "true" : "false");
+        wifi_is_setup_mode() ? "true" : "false",
+        settings_admin_is_set() ? "true" : "false");
 
     // WiFi
     char ip[16] = "";
@@ -449,6 +498,7 @@ static esp_err_t api_status_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t api_test_print_post_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     int rc = network_printer_test_print();
     if (rc == -1) return json_error(req, "printer offline");
     if (rc != 0) return json_error(req, "sending to the printer failed");
@@ -459,6 +509,7 @@ static esp_err_t api_test_print_post_handler(httpd_req_t *req) {
 }
 
 static esp_err_t api_jobs_get_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     const size_t size = 6144;
     char *buf = malloc(size);
     if (!buf) return json_error(req, "out of memory");
@@ -471,6 +522,7 @@ static esp_err_t api_jobs_get_handler(httpd_req_t *req) {
 
 // Raw bytes the client sent for the last logged job (first 8 KB).
 static esp_err_t api_capture_get_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     size_t len;
     uint8_t *data = job_log_capture_copy(&len);
     if (!data) {
@@ -484,7 +536,39 @@ static esp_err_t api_capture_get_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// Set / change / remove the admin password.  Body: {"password":"..."};
+// an empty password removes it.
+static esp_err_t api_password_post_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
+    char content[256];
+    int total = req->content_len;
+    if (total <= 0 || total >= (int)sizeof(content)) return json_error(req, "invalid request");
+    int got = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, content + got, total - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return json_error(req, "receive failed");
+        got += r;
+    }
+    content[got] = 0;
+
+    char pw[72];
+    int n = json_get_str(content, "password", pw, sizeof(pw));
+    memset(content, 0, sizeof(content));
+    if (n < 0 || n > 63) return json_error(req, "invalid password");
+    if (n > 0 && n < 8) return json_error(req, "password must be at least 8 characters");
+    bool ok = settings_admin_set(pw);
+    memset(pw, 0, sizeof(pw));
+    if (!ok) return json_error(req, "could not save password");
+
+    const char *resp = "{\"status\":\"ok\"}\n";
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, strlen(resp));
+    return ESP_OK;
+}
+
 static esp_err_t api_scan_post_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     start_scan();
     char resp[] = "{\"status\":\"started\"}\n";
     httpd_resp_set_type(req, "application/json");
@@ -493,6 +577,7 @@ static esp_err_t api_scan_post_handler(httpd_req_t *req) {
 }
 
 static esp_err_t api_reset_post_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     settings_reset(NULL);
     network_printer_close();
     ESP_LOGW(TAG, "Factory reset — rebooting");
@@ -505,6 +590,7 @@ static esp_err_t api_reset_post_handler(httpd_req_t *req) {
 }
 
 static esp_err_t api_scan_get_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     char buf[2048];
     int pos = 0;
     pos += snprintf(buf + pos, sizeof(buf) - pos,
@@ -647,6 +733,22 @@ static const char s_index_html[] =
 "</div>"
 
 "<div class='card'>"
+"<h2>Security</h2>"
+"<p class='muted' id='pwState' style='margin-bottom:10px'></p>"
+"<label for='newpw'>New admin password <span style='font-weight:400;color:#888'>(8-63 characters)</span></label>"
+"<input type='password' id='newpw' autocomplete='new-password'>"
+"<label for='newpw2'>Repeat password</label>"
+"<input type='password' id='newpw2' autocomplete='new-password'>"
+"<div class='btn-group'>"
+"<button class='btn btn-primary' onclick='setPassword(false)'>Set password</button>"
+"<button class='btn btn-secondary' id='rmPw' onclick='setPassword(true)'>Remove password</button>"
+"</div>"
+"<div id='pwStatus' class='status'></div>"
+"<p class='restart-note'>Forgot the password? Hold the setup button while powering on to start setup mode "
+"(no password needed there), then use Reset Settings.</p>"
+"</div>"
+
+"<div class='card'>"
 "<h2>Bridge Info</h2>"
 "<div id='bridgeInfo' style='font-size:.85rem;color:#555'></div>"
 "<div class='btn-group' style='margin-top:10px'>"
@@ -772,6 +874,9 @@ static const char s_index_html[] =
 "['WiFi',d.setup_mode?'setup mode (access point)':dot(w.connected?'ok':'bad')+(w.connected?esc(w.ssid)+' \u00b7 '+w.ip+' \u00b7 '+w.rssi+' dBm':'not connected')],"
 "['Uptime',ago(d.uptime_s)+' \u00b7 free RAM '+Math.round(d.free_heap/1024)+' KB']"
 "];"
+"if(!d.password_set&&!d.setup_mode)rows.push(['Security',dot('warn')+'no admin password \u2014 anyone on this network can change settings']);"
+"document.getElementById('pwState').textContent=d.password_set?'An admin password is set. The browser asks for it when you open this page (any user name).':'No admin password is set.';"
+"document.getElementById('rmPw').style.display=d.password_set?'':'none';"
 "document.getElementById('status').innerHTML=rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('');"
 "}"
 
@@ -792,6 +897,19 @@ static const char s_index_html[] =
 "(d.capture_bytes?' \u00b7 <a href=\"/api/capture\">download raw data of last job</a> ('+(d.capture_bytes/1024).toFixed(1)+' KB)':'');"
 "}"
 
+"async function setPassword(remove){"
+"const st=document.getElementById('pwStatus');"
+"const a=document.getElementById('newpw'),b=document.getElementById('newpw2');"
+"const show=(c,t)=>{st.className='status '+c;st.textContent=t;st.style.display=''};"
+"if(remove){if(!confirm('Remove the admin password?'))return;}"
+"else{if(a.value.length<8)return show('err','Password must be at least 8 characters.');"
+"if(a.value!==b.value)return show('err','The passwords do not match.');}"
+"const d=await api('/api/password',{method:'POST',body:JSON.stringify({password:remove?'':a.value})});"
+"a.value='';b.value='';"
+"if(d.status==='ok'){show('ok',remove?'Password removed.':'Password set. Reload the page and sign in with it (any user name).');loadStatus();}"
+"else show('err','Error: '+(d.error||'unknown'));"
+"}"
+
 "async function testPrint(){"
 "const btn=document.getElementById('testBtn'),st=document.getElementById('testStatus');"
 "btn.disabled=true;st.className='status info';st.textContent='Sending test page...';st.style.display='';"
@@ -808,6 +926,7 @@ static const char s_index_html[] =
 "</body></html>";
 
 static esp_err_t index_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
     httpd_resp_set_type(req, "text/html");
     httpd_resp_send(req, s_index_html, strlen(s_index_html));
     return ESP_OK;
@@ -858,6 +977,10 @@ static const httpd_uri_t uri_capture = {
     .uri = "/api/capture", .method = HTTP_GET, .handler = api_capture_get_handler,
 };
 
+static const httpd_uri_t uri_password = {
+    .uri = "/api/password", .method = HTTP_POST, .handler = api_password_post_handler,
+};
+
 static const httpd_uri_t uri_reset = {
     .uri = "/api/reset",
     .method = HTTP_POST,
@@ -891,6 +1014,7 @@ void http_server_start(void) {
     httpd_register_uri_handler(s_server, &uri_test_print);
     httpd_register_uri_handler(s_server, &uri_jobs);
     httpd_register_uri_handler(s_server, &uri_capture);
+    httpd_register_uri_handler(s_server, &uri_password);
 
     ESP_LOGI(TAG, "HTTP server started on port 80");
 }

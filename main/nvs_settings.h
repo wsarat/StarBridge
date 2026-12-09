@@ -44,6 +44,13 @@ void settings_save(const settings_t *s);
 // and would revert changes made in the web UI since the settings were loaded.
 void settings_save_printer_location(const char *ip, const uint8_t *mac);
 void settings_reset(settings_t *s);
+
+/* Admin password for the web UI (stored as a salted hash). */
+bool settings_admin_is_set(void);
+// Set (8..63 chars, checked by the caller) or remove (NULL/"") the password.
+bool settings_admin_set(const char *password);
+// True if password matches, or if no password is set.
+bool settings_admin_check(const char *password);
 void settings_mac_to_str(const uint8_t *mac, char *str, size_t len);
 bool settings_str_to_mac(const char *str, uint8_t *mac);
 

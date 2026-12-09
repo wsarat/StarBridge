@@ -3,6 +3,8 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "nvs_settings.h"
+#include "psa/crypto.h"
+#include "esp_random.h"
 
 static const char *TAG = "settings";
 static nvs_handle_t s_handle = 0;
@@ -25,10 +27,90 @@ bool settings_str_to_mac(const char *str, uint8_t *mac) {
     return false;
 }
 
+/* ── Admin password (web UI) ───────────────────────────────────────
+ * Stored as salt (16 random bytes) + iterated SHA-256(salt || ...), never
+ * the password itself.  Kept out of settings_t so it can't leak through
+ * the settings API. */
+#define ADMIN_SALT_LEN    16
+#define ADMIN_HASH_LEN    32
+#define ADMIN_HASH_ROUNDS 2000
+
+static bool s_admin_set = false;
+
+static bool admin_hash(const uint8_t *salt, const char *pw, uint8_t out[ADMIN_HASH_LEN]) {
+    if (psa_crypto_init() != PSA_SUCCESS) return false;
+    size_t olen;
+    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+    if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS ||
+        psa_hash_update(&op, salt, ADMIN_SALT_LEN) != PSA_SUCCESS ||
+        psa_hash_update(&op, (const uint8_t *)pw, strlen(pw)) != PSA_SUCCESS ||
+        psa_hash_finish(&op, out, ADMIN_HASH_LEN, &olen) != PSA_SUCCESS) {
+        psa_hash_abort(&op);
+        return false;
+    }
+    // Iterate to make brute-forcing a dumped hash slower.
+    for (int i = 0; i < ADMIN_HASH_ROUNDS; i++) {
+        op = psa_hash_operation_init();
+        if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS ||
+            psa_hash_update(&op, salt, ADMIN_SALT_LEN) != PSA_SUCCESS ||
+            psa_hash_update(&op, out, ADMIN_HASH_LEN) != PSA_SUCCESS ||
+            psa_hash_finish(&op, out, ADMIN_HASH_LEN, &olen) != PSA_SUCCESS) {
+            psa_hash_abort(&op);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool settings_admin_is_set(void) {
+    return s_admin_set;
+}
+
+bool settings_admin_set(const char *password) {
+    if (!s_open) return false;
+    if (!password || !password[0]) {
+        nvs_erase_key(s_handle, "admin_salt");
+        nvs_erase_key(s_handle, "admin_hash");
+        nvs_commit(s_handle);
+        s_admin_set = false;
+        ESP_LOGI(TAG, "Admin password removed");
+        return true;
+    }
+    uint8_t salt[ADMIN_SALT_LEN], hash[ADMIN_HASH_LEN];
+    esp_fill_random(salt, sizeof(salt));
+    if (!admin_hash(salt, password, hash)) return false;
+    if (nvs_set_blob(s_handle, "admin_salt", salt, sizeof(salt)) != ESP_OK ||
+        nvs_set_blob(s_handle, "admin_hash", hash, sizeof(hash)) != ESP_OK ||
+        nvs_commit(s_handle) != ESP_OK) {
+        return false;
+    }
+    s_admin_set = true;
+    ESP_LOGI(TAG, "Admin password set");
+    return true;
+}
+
+bool settings_admin_check(const char *password) {
+    if (!s_admin_set) return true;
+    if (!password) return false;
+    uint8_t salt[ADMIN_SALT_LEN], stored[ADMIN_HASH_LEN], hash[ADMIN_HASH_LEN];
+    size_t l1 = sizeof(salt), l2 = sizeof(stored);
+    if (nvs_get_blob(s_handle, "admin_salt", salt, &l1) != ESP_OK || l1 != sizeof(salt) ||
+        nvs_get_blob(s_handle, "admin_hash", stored, &l2) != ESP_OK || l2 != sizeof(stored)) {
+        return false;
+    }
+    if (!admin_hash(salt, password, hash)) return false;
+    uint8_t diff = 0;   // constant-time compare
+    for (int i = 0; i < ADMIN_HASH_LEN; i++) diff |= hash[i] ^ stored[i];
+    return diff == 0;
+}
+
 void settings_init(void) {
     esp_err_t err = nvs_open("settings", NVS_READWRITE, &s_handle);
     if (err == ESP_OK) {
         s_open = true;
+        size_t len = 0;
+        s_admin_set = (nvs_get_blob(s_handle, "admin_hash", NULL, &len) == ESP_OK &&
+                       len == ADMIN_HASH_LEN);
         ESP_LOGI(TAG, "Settings NVS opened");
     } else {
         ESP_LOGW(TAG, "Failed to open settings NVS: %s", esp_err_to_name(err));
@@ -157,8 +239,9 @@ void settings_save_printer_location(const char *ip, const uint8_t *mac) {
 }
 
 void settings_reset(settings_t *s) {
-    if (s_open) nvs_erase_all(s_handle);
+    if (s_open) nvs_erase_all(s_handle);   // also clears the admin password
     if (s_open) nvs_commit(s_handle);
+    s_admin_set = false;
 
     if (s) {
         memset(s, 0, sizeof(*s));
