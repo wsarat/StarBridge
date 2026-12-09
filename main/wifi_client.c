@@ -193,6 +193,8 @@ void wifi_init_sta(void) {
 
 // ── TCP connect to a given IP:port ──────────────────────────────────
 
+#define TCP_CONNECT_TIMEOUT_S 3
+
 static int tcp_connect_to(const char *ip, uint16_t port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -215,11 +217,31 @@ static int tcp_connect_to(const char *ip, uint16_t port) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    // lwIP's blocking connect() ignores socket timeouts and keeps resending
+    // the SYN (CONFIG_LWIP_TCP_SYNMAXRTX times, with backoff), which can take
+    // minutes for a powered-off printer.  Connect non-blocking and wait with
+    // select() for a bounded time instead.
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (ret < 0) {
+    if (ret < 0 && errno != EINPROGRESS) {
         close(fd);
         return -1;
     }
+    if (ret < 0) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval ctv = { .tv_sec = TCP_CONNECT_TIMEOUT_S, .tv_usec = 0 };
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (select(fd + 1, NULL, &wfds, NULL, &ctv) <= 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    fcntl(fd, F_SETFL, flags);   // back to blocking for send/recv
 
     int keepalive = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
@@ -336,23 +358,38 @@ static int network_printer_connect_locked(void) {
 // Scans subnet for open port 9100 using non-blocking connect +
 // polling SO_ERROR + getpeername for reliable completion detection.
 
+// Host range [*first, *last] to scan around base_ip, in host byte order
+// (addresses from esp_netif / lwIP are in network order).  Networks wider
+// than /24 are limited to our own /24: a /16 would be 65k hosts and take
+// hours.  Network and broadcast addresses are excluded.
+static void scan_range(uint32_t base_ip, uint32_t netmask,
+                       uint32_t *first, uint32_t *last) {
+    uint32_t b = ntohl(base_ip);
+    uint32_t m = ntohl(netmask);
+    if (m < 0xFFFFFF00u) m = 0xFFFFFF00u;
+    uint32_t net = b & m;
+    *first = net + 1;
+    *last  = (net | ~m) - 1;   // /31 and /32 give an empty range
+}
+
 int network_printer_scan(uint32_t base_ip, uint32_t netmask,
                          char results[][16], uint8_t macs[][PRINTER_MAC_LEN],
                          int max_results) {
-    uint32_t network = base_ip & netmask;
-    uint32_t broadcast = network | ~netmask;
     int count = 0;
     bool star_only = (star_bridge_get_mode() == STARLINE_MODE);
 
-    // Log network as dotted decimal using lwIP's memory-byte method
-    // lwIP on ESP32 stores addresses in HOST byte order; ip4addr_ntoa_r reads memory bytes directly
-    uint8_t *netb = (uint8_t *)&network;
-    ESP_LOGI(TAG, "Scanning subnet: %u.%u.%u.%u/24",
-             netb[0], netb[1], netb[2], netb[3]);
+    uint32_t first, last;
+    scan_range(base_ip, netmask, &first, &last);
+    ESP_LOGI(TAG, "Scanning %u.%u.%u.%u - %u.%u.%u.%u",
+             (unsigned)(first >> 24), (unsigned)((first >> 16) & 0xFF),
+             (unsigned)((first >> 8) & 0xFF), (unsigned)(first & 0xFF),
+             (unsigned)(last >> 24), (unsigned)((last >> 16) & 0xFF),
+             (unsigned)((last >> 8) & 0xFF), (unsigned)(last & 0xFF));
 
 #define SCAN_BATCH 8
 
-    for (uint32_t host_start = 1; host_start < 255 && count < max_results; host_start += SCAN_BATCH) {
+    for (uint32_t host_start = first; host_start <= last && count < max_results;
+         host_start += SCAN_BATCH) {
         struct {
             int fd;
             uint32_t ip;
@@ -360,12 +397,10 @@ int network_printer_scan(uint32_t base_ip, uint32_t netmask,
         } batch[SCAN_BATCH];
         int nbatch = 0;
 
-        for (uint32_t i = 0; i < SCAN_BATCH && (host_start + i) < 255; i++) {
+        for (uint32_t i = 0; i < SCAN_BATCH && (host_start + i) <= last; i++) {
             if (i > 0) vTaskDelay(pdMS_TO_TICKS(50));
-            uint32_t host = host_start + i;
-            // In host byte order on LE, host portion occupies the MSB side
-            uint32_t candidate = network | (host << 24);
-            if (candidate == base_ip || candidate == broadcast) continue;
+            uint32_t candidate = htonl(host_start + i);   // network order
+            if (candidate == base_ip) continue;
 
             int fd = socket(AF_INET, SOCK_STREAM, 0);
             if (fd < 0) continue;
@@ -464,13 +499,12 @@ int network_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len)
     if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK) return -1;
 
     uint32_t base = ip_info.ip.addr;
-    uint32_t netmask = ip_info.netmask.addr;
-    uint32_t network = base & netmask;
-    uint32_t broadcast = network | ~netmask;
+    uint32_t first, last;
+    scan_range(base, ip_info.netmask.addr, &first, &last);
 
-    for (uint32_t host = 1; host < 255; host++) {
-        uint32_t candidate = network | (host << 24);
-        if (candidate == base || candidate == broadcast) continue;
+    for (uint32_t host = first; host <= last; host++) {
+        uint32_t candidate = htonl(host);   // network order
+        if (candidate == base) continue;
 
         // First check ARP cache — fast path
         struct netif *lwip_netif = netif_default;

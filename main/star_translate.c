@@ -330,42 +330,6 @@ void star_translate_synthesize_model_info(uint8_t *out, uint16_t *out_len) {
     *out_len = prefix_len + mlen + suffix_len + 2;
 }
 
-/* ─── Handle DLE DC4 response from generic printer, synthesize Star ASB */
-
-int star_translate_handle_dle_dc4_response(const uint8_t *resp, int n, uint8_t query_type) {
-    /* DLE DC4 returns different status bytes depending on type:
-     * n=1  = paper-end (single byte, bit3 = paper-out)
-     * n=2  = error cause (single byte, bits for cutter/overtemp/etc.)
-     * Both have the 0xx1xx10b format (same as DLE EOT n=1). */
-
-    if (!lock_mutex(100)) return -1;
-    star_bridge_mode_t mode = s_bridge_mode;
-    unlock_mutex();
-
-    if (mode != GENERIC_MODE || !resp || n < 1) return -1;
-
-    uint8_t asb[STAR_ASB_LEN];
-    asb_init(asb);
-    asb[7] = encode_etb(etb_state);
-
-    /* Byte 2: offline bit (always present) */
-    if (resp[0] & 0x08) asb[2] |= 0x08;
-
-    /* Byte 5: paper-empty status (from DLE DC4 n=1 — paper sensor)
-     * This is what Star SDK checks to detect paper-out. */
-    if (query_type == 0x01) {
-        /* DLE DC4 n=1 = paper-end status (bit 3 = paper out) */
-        if (resp[0] & 0x08) asb[5] |= 0x08;  /* bit 3 = paper empty */
-    }
-
-    send_asb(asb);
-    ESP_LOGD(TAG, "Synthesized Star ASB for DLE DC4 %02X → offline=%s paper_empty=%s",
-             query_type, (resp[0] & 0x08) ? "yes" : "no",
-             (query_type == 0x01 && (resp[0] & 0x08)) ? "yes" : "no");
-
-    return 0;
-}
-
 /* ─── Unified query function (deduplicated) ──────────────────────
 
    This single function handles both DLE EOT and DLE DC4 queries:
