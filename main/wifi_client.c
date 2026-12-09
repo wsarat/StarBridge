@@ -17,6 +17,7 @@
 #include "lwip/etharp.h"
 #include "wifi_client.h"
 #include "nvs_settings.h"
+#include "star_translate.h"   // star_bridge_get_mode() for the scan filter
 #include <sys/poll.h>
 #include <sys/select.h>
 #include <stdbool.h>
@@ -316,6 +317,7 @@ int network_printer_scan(uint32_t base_ip, uint32_t netmask,
     uint32_t network = base_ip & netmask;
     uint32_t broadcast = network | ~netmask;
     int count = 0;
+    bool star_only = (star_bridge_get_mode() == STARLINE_MODE);
 
     // Log network as dotted decimal using lwIP's memory-byte method
     // lwIP on ESP32 stores addresses in HOST byte order; ip4addr_ntoa_r reads memory bytes directly
@@ -392,9 +394,11 @@ int network_printer_scan(uint32_t base_ip, uint32_t netmask,
                         memcpy(found_mac, eth_ret->addr, PRINTER_MAC_LEN);
                     }
                 }
-                // Only accept Star OUI (00:11:62)
+                // Star mode: only accept Star OUI (00:11:62).  Generic mode:
+                // accept any device on port 9100 (Xprinter, MUNBYN, ... have
+                // their own vendor OUIs).
                 static const uint8_t STAR_OUI[3] = {0x00, 0x11, 0x62};
-                if (memcmp(found_mac, STAR_OUI, 3) != 0) {
+                if (star_only && memcmp(found_mac, STAR_OUI, 3) != 0) {
                     ESP_LOGI(TAG, "Scanned %s — skip (MAC not Star: %02X:%02X:%02X...)",
                              batch[i].ip_str, found_mac[0], found_mac[1], found_mac[2]);
                 } else {
@@ -633,28 +637,57 @@ static int transient_connect_to_printer(void) {
     return fd;
 }
 
-// Connects to the printer, sends an ESC/POS peripheral-polling status request
-// (ESC GS ETX s=4), reads the 9-byte ASB response, and immediately closes
-// the socket.  Returns bytes read (>0) on success, -1 otherwise.
+// Read until a full ASB has arrived (TCP may split it), the peer closes,
+// or the 3 s timeout expires.  Returns bytes read, or -1 if none.
+static int recv_asb(int fd, uint8_t *buf, uint16_t bufsize) {
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int got = 0;
+    while (got < ASB_STATUS_LEN) {
+        int r = recv(fd, buf + got, bufsize - got, 0);
+        if (r <= 0) break;
+        got += r;
+    }
+    return got > 0 ? got : -1;
+}
+
+// Sends an ESC/POS peripheral-polling status request (ESC GS ETX s=4) and
+// reads the 9-byte ASB response.  If a print session is open, the query goes
+// over it and the session stays open: many printers accept only one TCP
+// client, so a second connection mid-job would fail and a successful print
+// would be reported as failed.  Otherwise a transient socket is used and
+// closed.  Returns bytes read (>0) on success, -1 otherwise.
 int network_printer_query_status(uint8_t *buf, uint16_t bufsize) {
     if (!buf || bufsize < ASB_STATUS_LEN) return -1;
 
-    int fd = transient_connect_to_printer();
-    if (fd < 0) return -1;
-
     // Star SPP peripheral polling: ESC GS ETX (1B 1D 03) s=4 n1=0x00 n2=0x00
     uint8_t cmd[] = { 0x1B, 0x1D, 0x03, 0x04, 0x00, 0x00 };
-    if (send(fd, cmd, sizeof(cmd), 0) < 0) {
-        close(fd);
-        return -1;
+    int n;
+
+    network_printer_lock();
+    if (printer_sock >= 0) {
+        network_printer_drain();   // drop stale/unsolicited bytes first
+        if (network_printer_send(cmd, sizeof(cmd)) < 0 || printer_sock < 0) {
+            network_printer_unlock();
+            return -1;
+        }
+        n = recv_asb(printer_sock, buf, ASB_STATUS_LEN);
+        // restore the session's normal read timeout
+        struct timeval tv_normal = { .tv_sec = 0, .tv_usec = 200000 };
+        setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_normal, sizeof(tv_normal));
+        network_printer_touch();
+        network_printer_unlock();
+    } else {
+        network_printer_unlock();
+        int fd = transient_connect_to_printer();
+        if (fd < 0) return -1;
+        if (send(fd, cmd, sizeof(cmd), 0) < 0) {
+            close(fd);
+            return -1;
+        }
+        n = recv_asb(fd, buf, ASB_STATUS_LEN);
+        close(fd);   // local socket only — persistent session untouched
     }
-
-    // Read 9-byte ASB response (Star format: length byte + 8 data bytes)
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    int n = recv(fd, buf, bufsize, 0);
-    close(fd);   // local socket only — persistent session untouched
 
     if (n < 0) {
         ESP_LOGW(TAG, "Status query failed (errno %d)", errno);
@@ -704,7 +737,10 @@ bool network_printer_is_available(void) {
 
     close(fd);
 
-    bool ok = (n >= 0);  // got something, or connection refused but alive
+    // The TCP connect and send succeeded, so the printer is reachable.  Not
+    // every printer answers DLE EOT (a Star printer in Star mode may stay
+    // silent), so a read timeout must not count as "offline".
+    bool ok = true;
     if (ok && n >= 1) {
         // DLE EOT n=1 returns a single byte: 0xx1xx10b (spec)
         // Bit 3 (0x08) = offline — Star SDK sets this bit when printer is offline.
@@ -713,7 +749,7 @@ bool network_printer_is_available(void) {
         ESP_LOGI(TAG, "Network printer probe: n=%d offline_bit=%s (alive)",
                  n, offline ? "yes" : "no");
     } else {
-        ESP_LOGI(TAG, "Network printer probe: %s (n=%d)", ok ? "alive" : "unreachable", n);
+        ESP_LOGD(TAG, "Network printer probe: alive, no status reply (n=%d)", n);
     }
     return ok;
 }

@@ -41,4 +41,7 @@ bool bt_spp_is_connected(void);
 // Returns pointer to internal buffer, or NULL if not connected
 const uint8_t *bt_spp_get_client_mac(void);
 
+// Changes every time a new client connects (0 = no connection yet).
+uint32_t bt_spp_connection_id(void);
+
 #endif // BT_SPP_SERVER_H

@@ -22,6 +22,14 @@ static uint32_t spp_handle = 0;
 static bool spp_connected = false;
 static uint8_t client_mac[6] = {0};
 static bool client_mac_valid = false;
+// Incremented on every new client connection, so the BT task can reset
+// per-connection state (ETB counter, model info) even if it never sees the
+// disconnected state in between.
+static volatile uint32_t s_conn_id = 0;
+
+uint32_t bt_spp_connection_id(void) {
+    return s_conn_id;
+}
 
 // Data receive queue (passes pointer + length)
 typedef struct {
@@ -159,9 +167,15 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
         break;
 
     case ESP_SPP_SRV_OPEN_EVT:
+        // Server role: this (not ESP_SPP_OPEN_EVT) is the event an incoming
+        // tablet connection produces, so record the client here.
         ESP_LOGI(TAG, "Server opened, handle=%lu", param->srv_open.handle);
         spp_handle = param->srv_open.handle;
+        memcpy(client_mac, param->srv_open.rem_bda, 6);
+        client_mac_valid = true;
         spp_connected = true;
+        s_conn_id++;
+        ESP_LOGI(TAG, "Client MAC: " MACSTR, MAC2STR(client_mac));
         break;
 
     default:

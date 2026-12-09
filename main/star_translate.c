@@ -55,7 +55,7 @@ static SemaphoreHandle_t s_mutex = NULL;
 static star_bridge_mode_t s_bridge_mode = STARLINE_MODE;
 
 // Printer model name shown in Star model info response.
-static char s_printer_model[32] = "XP-58";  // Default: Xprinter
+static char s_printer_model[32] = STAR_DEFAULT_PRINTER_MODEL;  // Default: Xprinter
 
 // Paper-present override: true = report paper present (prevents hold-print stalls).
 // Default: true.  Set via star_bridge_set_paper_present() or NVS restore.
@@ -119,7 +119,7 @@ void star_bridge_set_printer_model(const char *model) {
 }
 
 const char *star_bridge_get_printer_model(void) {
-    if (!lock_mutex(100)) return "XP-58";
+    if (!lock_mutex(100)) return STAR_DEFAULT_PRINTER_MODEL;
     const char *m = s_printer_model;
     unlock_mutex();
     return m;

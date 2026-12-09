@@ -38,6 +38,9 @@ Written for the StarBridge ESP32 firmware.
 // Length of a Star 9-byte ASB (Automatic Status Back) frame.
 #define STAR_ASB_LEN              9
 
+// Model name used when none is configured.
+#define STAR_DEFAULT_PRINTER_MODEL "XP-58"
+
 /* ─── Bridge mode selection ─────────────────────────────────────── */
 
 typedef enum {

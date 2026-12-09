@@ -618,6 +618,67 @@ static void status_check_task(void *arg) {
 
 #define BUF_SIZE 16384
 
+/*
+ * Parse buf[0..*buf_len): handle local commands, forward the rest to WiFi.
+ * Return value convention from try_handle_locally:
+ *   > 0: consumed N bytes locally, advance by N
+ *   < 0: forward -N bytes to WiFi, advance by -N
+ *   = 0: unknown at current position — find the next command boundary and
+ *        forward the run of unknown bytes as one chunk.  This handles print
+ *        data merged with control commands like ETB + ESC GS ETX (e.g.
+ *        endCheckedBlock commands packed in the same buffer as receipt text).
+ *
+ * Unless flush_tail is set, a command cut off at the end of the buffer is
+ * moved to the front of buf and kept (*buf_len = its length); returns true
+ * in that case.  Otherwise *buf_len becomes 0 and it returns false.
+ */
+static bool process_buffer(uint8_t *buf, uint16_t *buf_len, bool flush_tail) {
+    // New BT client: reset per-connection state.
+    static uint32_t last_conn_id = 0;
+    uint32_t conn_id = bt_spp_connection_id();
+    if (conn_id != last_conn_id) {
+        last_conn_id = conn_id;
+        etb_state = 0;
+        ESP_LOGI(TAG, "New BT client connected, resolving model info");
+        resolve_model_info(bt_spp_get_client_mac());
+    }
+
+    uint16_t len = *buf_len;
+    uint16_t pos = 0;
+    s_offline_reported_this_pass = false;
+
+    while (pos < len) {
+        uint16_t remaining = len - pos;
+        if (!flush_tail && incomplete_command_len(buf + pos, remaining)) {
+            // Keep the partial command for the next packet.
+            memmove(buf, buf + pos, remaining);
+            *buf_len = remaining;
+            ESP_LOGI(TAG, "Holding %d-byte partial command", remaining);
+            return true;
+        }
+        int consumed = try_handle_locally(buf + pos, remaining);
+        if (consumed > 0) {
+            // Never step past the data actually received.
+            pos += (consumed > remaining) ? remaining : (uint16_t)consumed;
+        } else if (consumed < 0) {
+            // Variable-length commands derive their length from a parameter
+            // byte; cap it so we never read past the buffer.
+            uint16_t fwd_len = (-consumed > remaining) ? remaining : (uint16_t)(-consumed);
+            log_hex("WIFI_CMD", buf + pos, fwd_len);
+            forward_to_wifi_printer(buf + pos, fwd_len);
+            pos += fwd_len;
+        } else {
+            uint16_t boundary = find_next_command_boundary(buf, len, pos);
+            uint16_t fwd_len = boundary - pos;
+            log_hex("WIFI_TX", buf + pos, fwd_len);
+            forward_to_wifi_printer(buf + pos, fwd_len);
+            pos = boundary;
+        }
+    }
+    *buf_len = 0;
+    return false;
+}
+
 static void bt_receive_task(void *arg) {
     uint8_t *buf = malloc(BUF_SIZE);
     uint16_t buf_len = 0;
@@ -638,83 +699,29 @@ static void bt_receive_task(void *arg) {
             log_hex("BT_RX", data, len);
             holding_tail = false;   // new bytes: re-parse on the next idle gap
 
+            if (buf_len + len > BUF_SIZE) {
+                // Continuous stream (e.g. a large raster receipt) filled the
+                // buffer.  Run it through the normal parser rather than
+                // forwarding it raw, so commands inside it are still handled.
+                ESP_LOGI(TAG, "Buffer full, processing %d bytes", buf_len);
+                process_buffer(buf, &buf_len, false);   // may keep a short tail
+            }
             if (buf_len + len <= BUF_SIZE) {
                 memcpy(buf + buf_len, data, len);
                 buf_len += len;
-            } else if (buf_len > 0) {
-                ESP_LOGI(TAG, "Buffer full, flushing %d bytes to WiFi", buf_len);
-                log_hex("WIFI_TX", buf, buf_len);
-                forward_to_wifi_printer(buf, buf_len);
-                buf_len = 0;
-                if (len <= BUF_SIZE) {
-                    memcpy(buf, data, len);
-                    buf_len = len;
-                }
+            } else {
+                ESP_LOGE(TAG, "Dropping %d-byte BT packet (larger than buffer)", len);
             }
             bt_spp_free(data);
-        } else {
+        } else if (buf_len > 0) {
             // Waiting for the rest of a split command: give it a little time,
             // then process what we have (it may just be print data).
             bool flush_tail = holding_tail &&
                 (xTaskGetTickCount() - hold_since) >= pdMS_TO_TICKS(SPLIT_CMD_HOLD_MS);
             if (holding_tail && !flush_tail) continue;
-            holding_tail = false;
 
-            if (buf_len > 0) {
-                // Track SPP connection state to reset session flags on reconnect
-                static bool spp_was_connected = false;
-                if (!spp_was_connected && bt_spp_is_connected()) {
-                    spp_was_connected = true;
-                    ESP_LOGI(TAG, "New BT client connected, resolving model info");
-                    const uint8_t *client_mac = bt_spp_get_client_mac();
-                    resolve_model_info(client_mac);
-                } else if (!bt_spp_is_connected()) {
-                    spp_was_connected = false;
-                }
-
-                // Process buffer: handle local commands, forward others to WiFi
-                // Return value convention from try_handle_locally:
-                //   > 0: consumed N bytes locally, advance by N
-                //   < 0: forward -N bytes to WiFi, advance by -N
-                //   = 0: unknown at current position — find the next command
-                //        boundary and forward the run of unknown bytes as
-                //        one chunk. This handles cases where print data is
-                //        merged with control commands like ETB + ESC GS ETX
-                //        (e.g., endCheckedBlock initial commands packed in
-                //        the same buffer as receipt text).
-                uint16_t pos = 0;
-                s_offline_reported_this_pass = false;
-                while (pos < buf_len) {
-                    uint16_t remaining = buf_len - pos;
-                    if (!flush_tail && incomplete_command_len(buf + pos, remaining)) {
-                        // Keep the partial command for the next packet.
-                        memmove(buf, buf + pos, remaining);
-                        holding_tail = true;
-                        hold_since = xTaskGetTickCount();
-                        ESP_LOGI(TAG, "Holding %d-byte partial command", remaining);
-                        break;
-                    }
-                    int consumed = try_handle_locally(buf + pos, remaining);
-                    if (consumed > 0) {
-                        // Never step past the data actually received.
-                        pos += (consumed > remaining) ? remaining : (uint16_t)consumed;
-                    } else if (consumed < 0) {
-                        // Variable-length commands derive their length from a
-                        // parameter byte; cap it so we never read past buf_len.
-                        uint16_t fwd_len = (-consumed > remaining) ? remaining : (uint16_t)(-consumed);
-                        log_hex("WIFI_CMD", buf + pos, fwd_len);
-                        forward_to_wifi_printer(buf + pos, fwd_len);
-                        pos += fwd_len;
-                    } else {
-                        uint16_t boundary = find_next_command_boundary(buf, buf_len, pos);
-                        uint16_t fwd_len = boundary - pos;
-                        log_hex("WIFI_TX", buf + pos, fwd_len);
-                        forward_to_wifi_printer(buf + pos, fwd_len);
-                        pos = boundary;
-                    }
-                }
-                buf_len = holding_tail ? (buf_len - pos) : 0;
-            }
+            holding_tail = process_buffer(buf, &buf_len, flush_tail);
+            if (holding_tail) hold_since = xTaskGetTickCount();
         }
     }
 }

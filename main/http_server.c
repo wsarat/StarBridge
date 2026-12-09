@@ -116,6 +116,9 @@ static const char *json_esc(const char *s, char *out, size_t outlen) {
 }
 
 static esp_err_t api_settings_get_handler(httpd_req_t *req) {
+    // Re-read NVS: wifi_client updates the printer IP/MAC when it
+    // rediscovers the printer, so the boot-time copy may be stale.
+    load_settings();
     char buf[512];
     char esc_ssid[64] = "";
     json_esc(s_current_settings.wifi_ssid, esc_ssid, sizeof(esc_ssid));
@@ -149,6 +152,9 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     if (ret <= 0) return json_error(req, "no data");
     content[ret] = 0;
 
+    // Start from what is in NVS now, not the boot-time copy, so saving the
+    // form doesn't write back a printer IP that has since been rediscovered.
+    load_settings();
     settings_t new = s_current_settings;
 
     // parse printer_mac
@@ -301,9 +307,8 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     /* Apply bridge mode change immediately (in case user switched from Star→Generic). */
     star_bridge_set_mode(
         new.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? GENERIC_MODE : STARLINE_MODE);
-    if (new.printer_model[0]) {
-        star_bridge_set_printer_model(new.printer_model);
-    }
+    star_bridge_set_printer_model(
+        new.printer_model[0] ? new.printer_model : STAR_DEFAULT_PRINTER_MODEL);
 
     /* Apply translation layer runtime config immediately. */
     star_bridge_set_paper_present(new.paper_present);

@@ -126,7 +126,11 @@ void settings_save(const settings_t *s) {
 
     /* Bridge mode and model (generic printer support) */
     nvs_set_u8(s_handle, "bridge_mode", s->bridge_mode);
-    if (s->printer_model[0]) nvs_set_str(s_handle, "printer_model", s->printer_model);
+    if (s->printer_model[0]) {
+        nvs_set_str(s_handle, "printer_model", s->printer_model);
+    } else {
+        nvs_erase_key(s_handle, "printer_model");   // cleared → back to default
+    }
 
     /* Translation layer runtime config */
     nvs_set_u8(s_handle, "paper_present", (uint8_t)s->paper_present);
