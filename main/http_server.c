@@ -46,7 +46,6 @@ static bool s_scanning = false;
 
 static void scan_task(void *arg) {
     (void)arg;
-    s_scanning = true;
     s_scan_count = 0;
 
     esp_netif_t *netif = wifi_get_sta_netif();
@@ -86,7 +85,11 @@ static void scan_task(void *arg) {
 
 static void start_scan(void) {
     if (s_scanning) return;
-    xTaskCreate(scan_task, "scan", 4096, NULL, 2, NULL);
+    s_scanning = true;   // set before the task runs, so a second POST can't start another
+    if (xTaskCreate(scan_task, "scan", 4096, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start scan task");
+        s_scanning = false;
+    }
 }
 
 // ─── REST API handlers ──────────────────────────────────────────────
@@ -120,8 +123,12 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
     // rediscovers the printer, so the boot-time copy may be stale.
     load_settings();
     char buf[512];
-    char esc_ssid[64] = "";
+    char esc_ssid[72] = "";
+    char esc_model[72] = "";
+    char esc_ip[96] = "";
     json_esc(s_current_settings.wifi_ssid, esc_ssid, sizeof(esc_ssid));
+    json_esc(s_current_settings.printer_model, esc_model, sizeof(esc_model));
+    json_esc(s_current_settings.printer_ip, esc_ip, sizeof(esc_ip));
     int n = snprintf(buf, sizeof(buf),
         "{"
         "\"printer_mac\":\"%s\","
@@ -134,11 +141,11 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         "\"query_interval_ms\":%u"
         "}\n",
         s_current_settings.printer_mac_str,
-        s_current_settings.printer_ip,
+        esc_ip,
         s_current_settings.printer_port,
         esc_ssid,
         s_current_settings.bridge_mode,
-        s_current_settings.printer_model[0] ? s_current_settings.printer_model : "default",
+        esc_model,
         s_current_settings.paper_present ? "true" : "false",
         (unsigned int)s_current_settings.query_interval_ms);
     httpd_resp_set_type(req, "application/json");
@@ -146,171 +153,195 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// ─── Minimal JSON field readers (flat object, as sent by the web UI) ──
+
+// Locate "key": and return a pointer to the value (whitespace skipped).
+static const char *json_find(const char *json, const char *key) {
+    char pat[40];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    size_t plen = strlen(pat);
+    for (const char *p = strstr(json, pat); p; p = strstr(p + 1, pat)) {
+        const char *q = p + plen;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') continue;   // matched inside a value, keep looking
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        return q;
+    }
+    return NULL;
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+#define JSON_MISSING  (-1)   // key absent or not a string
+#define JSON_INVALID  (-2)   // malformed or longer than the output buffer
+
+// Read a string value, decoding JSON escapes (\" \\ \/ \b \f \n \r \t \uXXXX)
+// so e.g. a WiFi password containing a backslash or quote is stored as typed.
+// Returns the length, JSON_MISSING or JSON_INVALID.
+static int json_get_str(const char *json, const char *key, char *out, size_t outlen) {
+    const char *v = json_find(json, key);
+    if (!v || *v != '"') return JSON_MISSING;
+    v++;
+    size_t j = 0;
+    while (*v && *v != '"') {
+        char tmp[3];
+        size_t n = 1;
+        char c = *v++;
+        if (c == '\\') {
+            char e = *v++;
+            switch (e) {
+            case '"':  c = '"';  break;
+            case '\\': c = '\\'; break;
+            case '/':  c = '/';  break;
+            case 'b':  c = '\b'; break;
+            case 'f':  c = '\f'; break;
+            case 'n':  c = '\n'; break;
+            case 'r':  c = '\r'; break;
+            case 't':  c = '\t'; break;
+            case 'u': {
+                unsigned cp = 0;
+                for (int k = 0; k < 4; k++) {
+                    int h = hexval(v[k]);
+                    if (h < 0) return JSON_INVALID;
+                    cp = (cp << 4) | (unsigned)h;
+                }
+                v += 4;
+                if (cp >= 0xD800 && cp <= 0xDFFF) return JSON_INVALID;  // no surrogates
+                if (cp < 0x80) {
+                    c = (char)cp;
+                } else if (cp < 0x800) {
+                    tmp[0] = (char)(0xC0 | (cp >> 6));
+                    tmp[1] = (char)(0x80 | (cp & 0x3F));
+                    n = 2;
+                } else {
+                    tmp[0] = (char)(0xE0 | (cp >> 12));
+                    tmp[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    tmp[2] = (char)(0x80 | (cp & 0x3F));
+                    n = 3;
+                }
+                break;
+            }
+            default:
+                return JSON_INVALID;
+            }
+        }
+        if (j + n >= outlen) return JSON_INVALID;
+        if (n == 1) out[j++] = c;
+        else for (size_t k = 0; k < n; k++) out[j++] = tmp[k];
+    }
+    if (*v != '"') return JSON_INVALID;   // unterminated
+    out[j] = 0;
+    return (int)j;
+}
+
+static bool json_get_int(const char *json, const char *key, long *out) {
+    const char *v = json_find(json, key);
+    if (!v) return false;
+    char *end;
+    long x = strtol(v, &end, 10);
+    if (end == v) return false;
+    *out = x;
+    return true;
+}
+
+static bool json_get_bool(const char *json, const char *key, bool *out) {
+    const char *v = json_find(json, key);
+    if (!v) return false;
+    if (strncmp(v, "true", 4) == 0 || *v == '1')  { *out = true;  return true; }
+    if (strncmp(v, "false", 5) == 0 || *v == '0') { *out = false; return true; }
+    return false;
+}
+
 static esp_err_t api_settings_put_handler(httpd_req_t *req) {
-    char content[384];
-    int ret = httpd_req_recv(req, content, sizeof(content) - 1);
-    if (ret <= 0) return json_error(req, "no data");
-    content[ret] = 0;
+    // Handlers run one at a time on the httpd task, so a static buffer is
+    // safe and keeps it off the task stack.
+    static char content[1024];
+
+    int total = req->content_len;
+    if (total <= 0) return json_error(req, "no data");
+    if (total >= (int)sizeof(content)) return json_error(req, "request too large");
+    int got = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, content + got, total - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return json_error(req, "receive failed");
+        got += r;
+    }
+    content[got] = 0;
 
     // Start from what is in NVS now, not the boot-time copy, so saving the
     // form doesn't write back a printer IP that has since been rediscovered.
     load_settings();
+    settings_t old = s_current_settings;
     settings_t new = s_current_settings;
+    char str[72];
+    int n;
+    long num;
+    bool flag;
 
-    // parse printer_mac
-    char *mc = strstr(content, "\"printer_mac\"");
-    if (mc) {
-        char *val = strchr(mc, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            if (*val == '"') val++;
-            char *end = val;
-            while (*end && *end != '"') end++;
-            if (end > val) {
-                char tmp[32];
-                int len = (end - val < 31) ? (end - val) : 31;
-                memcpy(tmp, val, len);
-                tmp[len] = 0;
-                if (settings_str_to_mac(tmp, new.printer_mac)) {
-                    settings_mac_to_str(new.printer_mac, new.printer_mac_str,
-                                        sizeof(new.printer_mac_str));
-                }
-            }
-        }
+    // Empty strings mean "keep current" for MAC, IP, SSID and password.
+    n = json_get_str(content, "printer_mac", str, sizeof(str));
+    if (n == JSON_INVALID) return json_error(req, "invalid printer_mac");
+    if (n > 0) {
+        if (!settings_str_to_mac(str, new.printer_mac)) return json_error(req, "invalid printer_mac");
+        settings_mac_to_str(new.printer_mac, new.printer_mac_str, sizeof(new.printer_mac_str));
     }
 
-    // parse printer_ip
-    char *ipk = strstr(content, "\"printer_ip\"");
-    if (ipk) {
-        char *val = strchr(ipk, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            if (*val == '"') val++;
-            char *end = val;
-            while (*end && *end != '"') end++;
-            if (end > val && (end - val) < (int)sizeof(new.printer_ip)) {
-                memcpy(new.printer_ip, val, end - val);
-                new.printer_ip[end - val] = 0;
-            }
-        }
+    n = json_get_str(content, "printer_ip", str, sizeof(str));
+    if (n == JSON_INVALID) return json_error(req, "invalid printer_ip");
+    if (n > 0) {
+        struct in_addr a;
+        if (inet_pton(AF_INET, str, &a) != 1) return json_error(req, "invalid printer_ip");
+        strncpy(new.printer_ip, str, sizeof(new.printer_ip) - 1);
+        new.printer_ip[sizeof(new.printer_ip) - 1] = 0;
     }
 
-    // parse printer_port
-    char *pk = strstr(content, "\"printer_port\"");
-    if (pk) {
-        char *val = strchr(pk, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            new.printer_port = (uint16_t)atoi(val);
-        }
+    if (json_get_int(content, "printer_port", &num)) {
+        if (num < 1 || num > 65535) return json_error(req, "invalid printer_port");
+        new.printer_port = (uint16_t)num;
     }
 
-    // parse wifi_ssid
-    char *sk = strstr(content, "\"wifi_ssid\"");
-    if (sk) {
-        char *val = strchr(sk, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            if (*val == '"') val++;
-            char *end = val;
-            while (*end && *end != '"') end++;
-            if (end > val && (end - val) < (int)sizeof(new.wifi_ssid)) {
-                memcpy(new.wifi_ssid, val, end - val);
-                new.wifi_ssid[end - val] = 0;
-            }
-        }
+    n = json_get_str(content, "wifi_ssid", str, sizeof(str));
+    if (n == JSON_INVALID || n >= (int)sizeof(new.wifi_ssid)) return json_error(req, "wifi_ssid too long (max 31)");
+    if (n > 0) memcpy(new.wifi_ssid, str, n + 1);
+
+    n = json_get_str(content, "wifi_pass", str, sizeof(str));
+    if (n == JSON_INVALID || n >= (int)sizeof(new.wifi_pass)) return json_error(req, "wifi_pass too long (max 63)");
+    if (n > 0 && n < 8) return json_error(req, "wifi_pass must be at least 8 characters");
+    if (n > 0) memcpy(new.wifi_pass, str, n + 1);
+
+    if (json_get_int(content, "bridge_mode", &num)) {
+        if (num < 0 || num > 1) return json_error(req, "invalid bridge_mode");
+        new.bridge_mode = (uint8_t)num;
     }
 
-    char *psk = strstr(content, "\"wifi_pass\"");
-    if (psk) {
-        char *val = strchr(psk, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            if (*val == '"') val++;
-            char *end = val;
-            while (*end && *end != '"') end++;
-            if (end > val && (end - val) < (int)sizeof(new.wifi_pass)) {
-                memcpy(new.wifi_pass, val, end - val);
-                new.wifi_pass[end - val] = 0;
-            }
-        }
-    }
+    // Model: present-but-empty clears it back to the default.
+    n = json_get_str(content, "printer_model", str, sizeof(str));
+    if (n == JSON_INVALID || n >= (int)sizeof(new.printer_model)) return json_error(req, "printer_model too long (max 31)");
+    if (n >= 0) memcpy(new.printer_model, str, n + 1);
 
-    // parse bridge_mode (0=Star, 1=Generic)
-    char *bmk = strstr(content, "\"bridge_mode\"");
-    if (bmk) {
-        char *val = strchr(bmk, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            int mode = atoi(val);
-            if (mode >= 0 && mode <= 1) new.bridge_mode = (uint8_t)mode;
-        }
-    }
+    if (json_get_bool(content, "paper_present", &flag)) new.paper_present = flag;
 
-    // parse printer_model (string)
-    char *pmk = strstr(content, "\"printer_model\"");
-    if (pmk) {
-        char *val = strchr(pmk, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            if (*val == '"') val++;
-            char *end = val;
-            while (*end && *end != '"') end++;
-            if (end > val && (end - val) < (int)sizeof(new.printer_model)) {
-                memcpy(new.printer_model, val, end - val);
-                new.printer_model[end - val] = 0;
-            } else {
-                new.printer_model[0] = 0;  // empty string → use default
-            }
-        }
-    }
-
-    // parse paper_present (boolean)
-    char *pkm = strstr(content, "\"paper_present\"");
-    if (pkm) {
-        char *val = strchr(pkm, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            if (strncmp(val, "true", 4) == 0 || strncmp(val, "1", 1) == 0) {
-                new.paper_present = true;
-            } else if (strncmp(val, "false", 5) == 0 || strncmp(val, "0", 1) == 0) {
-                new.paper_present = false;
-            }
-        }
-    }
-
-    // parse query_interval_ms (integer, min 100ms)
-    char *qim = strstr(content, "\"query_interval_ms\"");
-    if (qim) {
-        char *val = strchr(qim, ':');
-        if (val) {
-            val++;
-            while (*val == ' ' || *val == '\t') val++;
-            uint32_t interval = (uint32_t)atoi(val);
-            if (interval < 100) interval = 100;  // min 100ms
-            if (interval > 60000) interval = 60000;  // max 60s
-            new.query_interval_ms = interval;
-        }
+    if (json_get_int(content, "query_interval_ms", &num)) {
+        if (num < 100) num = 100;      // min 100 ms
+        if (num > 60000) num = 60000;  // max 60 s
+        new.query_interval_ms = (uint32_t)num;
     }
 
     settings_save(&new);
     s_current_settings = new;
 
-    /* Apply bridge mode change immediately (in case user switched from Star→Generic). */
+    /* Apply bridge settings immediately. */
     star_bridge_set_mode(
         new.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? GENERIC_MODE : STARLINE_MODE);
     star_bridge_set_printer_model(
         new.printer_model[0] ? new.printer_model : STAR_DEFAULT_PRINTER_MODEL);
-
-    /* Apply translation layer runtime config immediately. */
     star_bridge_set_paper_present(new.paper_present);
     star_bridge_set_query_interval_ms(new.query_interval_ms);
 
@@ -320,15 +351,20 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
              new.printer_model[0] ? new.printer_model : "(default)",
              new.paper_present ? "ON" : "OFF", (unsigned int)new.query_interval_ms);
 
-    char resp[] = "{\"status\":\"ok\"}\n";
+    // WiFi credentials only take effect on (re)start: reboot when they
+    // changed, or in setup mode once an SSID is set.
+    bool wifi_changed = strcmp(old.wifi_ssid, new.wifi_ssid) != 0 ||
+                        strcmp(old.wifi_pass, new.wifi_pass) != 0;
+    bool reboot = wifi_is_setup_mode() ? (new.wifi_ssid[0] != 0) : wifi_changed;
+
+    const char *resp = reboot ? "{\"status\":\"ok\",\"reboot\":true}\n"
+                              : "{\"status\":\"ok\"}\n";
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, strlen(resp));
 
-    // In setup mode, reboot after saving so the ESP starts in STA mode
-    // (the response is already sent, browser will reconnect after reboot).
-    if (wifi_is_setup_mode() && new.wifi_ssid[0]) {
-        ESP_LOGW(TAG, "Setup mode — rebooting to connect WiFi in STA mode");
-        vTaskDelay(pdMS_TO_TICKS(500));
+    if (reboot) {
+        ESP_LOGW(TAG, "WiFi settings changed - rebooting to apply");
+        vTaskDelay(pdMS_TO_TICKS(500));   // let the response go out
         esp_restart();
     } else {
         // Drop the current session so the next print connects with the new
@@ -418,6 +454,11 @@ static const char s_index_html[] =
 ".scan-item .selected{color:#2563eb;font-weight:700}"
 "#scanResults{max-height:280px;overflow-y:auto;border:1px solid #e5e7eb;border-radius:6px;margin-bottom:12px;display:none}"
 ".restart-note{font-size:.75rem;color:#888;margin-top:8px}"
+".btn-warning{background:#f59e0b;color:#fff}"
+".btn-warning:hover{background:#d97706}"
+"select{width:100%;padding:10px 12px;border:1px solid #ccc;border-radius:6px;font-size:.95rem;margin-bottom:12px;background:#fff}"
+".check{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:.9rem}"
+"h2{font-size:1.05rem;margin-bottom:12px}"
 "</style>"
 "</head>"
 "<body>"
@@ -441,6 +482,26 @@ static const char s_index_html[] =
 "<button class='btn btn-secondary' onclick='loadSettings()'>Refresh</button>"
 "</div>"
 "<div id='saveStatus' class='status'></div>"
+"</div>"
+
+"<div class='card'>"
+"<h2>Printer Type</h2>"
+"<label for='mode'>Bridge mode</label>"
+"<select id='mode' onchange='modeChanged()'>"
+"<option value='0'>Star printer (passthrough)</option>"
+"<option value='1'>Generic ESC/POS printer (translate)</option>"
+"</select>"
+"<div id='genericOpts'>"
+"<label for='model'>Model name reported to the tablet</label>"
+"<input type='text' id='model' maxlength='31' placeholder='XP-58'>"
+"<label class='check'><input type='checkbox' id='paper'> Report paper present</label>"
+"<label for='interval'>Min. ms between status queries</label>"
+"<input type='number' id='interval' min='100' max='60000' placeholder='500'>"
+"</div>"
+"<div class='btn-group'>"
+"<button class='btn btn-primary' onclick='saveSettings()'>Save</button>"
+"</div>"
+"<div id='modeStatus' class='status'></div>"
 "</div>"
 
 "<div class='card'>"
@@ -473,21 +534,39 @@ static const char s_index_html[] =
 "if(d.printer_port)document.getElementById('port').value=d.printer_port;"
 "if(d.wifi_ssid)document.getElementById('ssid').value=d.wifi_ssid;"
 "document.getElementById('pass').value='';"
+"document.getElementById('mode').value=String(d.bridge_mode||0);"
+"document.getElementById('model').value=d.printer_model||'';"
+"document.getElementById('paper').checked=!!d.paper_present;"
+"document.getElementById('interval').value=d.query_interval_ms||500;"
+"modeChanged();"
+"}"
+"function modeChanged(){"
+"document.getElementById('genericOpts').style.display="
+"document.getElementById('mode').value==='1'?'block':'none';"
 "}"
 
 "async function saveSettings(){"
-"const st=document.getElementById('saveStatus');"
-"st.className='status info';st.textContent='Saving...';"
+"const sts=[document.getElementById('saveStatus'),document.getElementById('modeStatus')];"
+"const show=(c,t)=>sts.forEach(s=>{s.className='status '+c;s.textContent=t;s.style.display=''});"
+"show('info','Saving...');"
+"const v=id=>document.getElementById(id).value;"
 "const body=JSON.stringify({"
-"printer_mac:document.getElementById('mac').value,"
-"printer_ip:document.getElementById('ip').value,"
-"printer_port:parseInt(document.getElementById('port').value)||9100,"
-"wifi_ssid:document.getElementById('ssid').value,"
-"wifi_pass:document.getElementById('pass').value"
+"printer_mac:v('mac'),"
+"printer_ip:v('ip'),"
+"printer_port:parseInt(v('port'))||9100,"
+"wifi_ssid:v('ssid'),"
+"wifi_pass:v('pass'),"
+"bridge_mode:parseInt(v('mode'))||0,"
+"printer_model:v('model'),"
+"paper_present:document.getElementById('paper').checked,"
+"query_interval_ms:parseInt(v('interval'))||500"
 "});"
 "const d=await api('/api/settings',{method:'PUT',body});"
-"if(d.status==='ok'){st.className='status ok';st.textContent='Saved! Reconnecting...';setTimeout(()=>st.style.display='none',3000)}"
-"else{st.className='status err';st.textContent='Error: '+(d.error||'unknown')}"
+"if(d.status==='ok'){"
+"show('ok',d.reboot?'Saved. Rebooting to apply WiFi settings...':'Saved.');"
+"if(!d.reboot)setTimeout(()=>sts.forEach(s=>s.style.display='none'),3000);"
+"loadInfo()}"
+"else{show('err','Error: '+(d.error||'unknown'))}"
 "}"
 
 "async function resetSettings(){"
@@ -537,8 +616,12 @@ static const char s_index_html[] =
 "async function loadInfo(){"
 "const div=document.getElementById('bridgeInfo');"
 "const d=await api('/api/settings');"
-"const s=d.printer_mac?'<strong>MAC:</strong> '+d.printer_mac+'<br>':'';"
-"div.innerHTML=s+'<strong>IP:</strong> '+d.printer_ip+':'+d.printer_port+'<br>';"
+"const lines=[];"
+"if(d.printer_mac)lines.push('Printer MAC: '+d.printer_mac);"
+"lines.push('Printer IP: '+(d.printer_ip||'(not set)')+':'+d.printer_port);"
+"lines.push('Mode: '+(d.bridge_mode==1?'Generic ESC/POS':'Star'));"
+"div.textContent='';"
+"lines.forEach(t=>{const p=document.createElement('div');p.textContent=t;div.appendChild(p)});"
 "}"
 
 "loadSettings();loadInfo();"

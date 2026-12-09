@@ -39,6 +39,10 @@ typedef struct {
 void settings_init(void);
 void settings_load(settings_t *s);
 void settings_save(const settings_t *s);
+// Write only the printer IP and (if mac is non-NULL) MAC.  Use this from
+// background discovery instead of settings_save(), which writes every field
+// and would revert changes made in the web UI since the settings were loaded.
+void settings_save_printer_location(const char *ip, const uint8_t *mac);
 void settings_reset(settings_t *s);
 void settings_mac_to_str(const uint8_t *mac, char *str, size_t len);
 bool settings_str_to_mac(const char *str, uint8_t *mac);

@@ -264,7 +264,7 @@ static int connect_and_remember(const char *ip, settings_t *s) {
     if (strcmp(s->printer_ip, ip) != 0) {
         strncpy(s->printer_ip, ip, sizeof(s->printer_ip) - 1);
         s->printer_ip[sizeof(s->printer_ip) - 1] = 0;
-        settings_save(s);
+        settings_save_printer_location(s->printer_ip, NULL);
     }
     return 0;
 }
@@ -341,7 +341,7 @@ static int network_printer_connect_locked(void) {
                     memcpy(s.printer_mac, found_macs[i], PRINTER_MAC_LEN);
                     settings_mac_to_str(s.printer_mac, s.printer_mac_str,
                                         sizeof(s.printer_mac_str));
-                    settings_save(&s);
+                    settings_save_printer_location(NULL, s.printer_mac);
                 }
                 ESP_LOGI(TAG, "Connected via subnet scan %s:%d",
                          found[i], s.printer_port);
@@ -842,11 +842,7 @@ int network_printer_rediscover(void) {
             return -1;
         }
         ESP_LOGI(TAG, "Auto-selected printer %s", found[0]);
-        strncpy(s.printer_ip, found[0], sizeof(s.printer_ip) - 1);
-        s.printer_ip[sizeof(s.printer_ip) - 1] = 0;
-        memcpy(s.printer_mac, found_macs[0], PRINTER_MAC_LEN);
-        settings_mac_to_str(s.printer_mac, s.printer_mac_str, sizeof(s.printer_mac_str));
-        settings_save(&s);
+        settings_save_printer_location(found[0], found_macs[0]);
         return 0;
     }
 
@@ -856,9 +852,7 @@ int network_printer_rediscover(void) {
     }
     if (strcmp(s.printer_ip, found_ip) != 0) {
         ESP_LOGI(TAG, "Printer moved: %s -> %s", s.printer_ip, found_ip);
-        strncpy(s.printer_ip, found_ip, sizeof(s.printer_ip) - 1);
-        s.printer_ip[sizeof(s.printer_ip) - 1] = 0;
-        settings_save(&s);
+        settings_save_printer_location(found_ip, NULL);
     }
     return 0;
 }

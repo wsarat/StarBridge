@@ -446,12 +446,28 @@ static int translate_star_command(const uint8_t *data, uint16_t len) {
      * Returns >0 = consumed N bytes, <0  = forward -N bytes, 0   = unknown (pass through).
      * Only active in GENERIC_MODE; returns 0 in STARLINE_MODE. */
 
-    if (len < 2 || s_bridge_mode == STARLINE_MODE) return 0;
+    // len 1 is allowed: a lone ETB can be the last byte of a buffer.
+    if (len < 1 || s_bridge_mode == STARLINE_MODE) return 0;
 
-    /* DLE ENQ, ESC GS ETX, ESC RS E, ETB, ESC @, ESC I, raster mode etc.
-     * have fixed lengths and are parsed by try_handle_locally() in main.c
-     * (which also keeps the ETB counter).  Only strip what main.c doesn't
-     * know about.  Never guess a length from a parameter byte here. */
+    /* DLE ENQ, ESC GS ETX, ESC @, ESC I, raster mode etc. have fixed lengths
+     * and are parsed by try_handle_locally() in main.c.  Only handle here
+     * what generic mode treats differently.  Never guess a length from a
+     * parameter byte. */
+
+    /* ── ETB (17) / ESC RS E n (1B 1E 45 n) — Star checked-block counter ──
+     * Star-only: the counter lives on the bridge (etb_state, reported in the
+     * synthesized ASB), and a generic printer has no use for these bytes and
+     * may print them as junk.  Update the counter here and don't forward. */
+    if (data[0] == 0x17) {
+        etb_state++;
+        ESP_LOGD(TAG, "Consumed: ETB (counter=%d)", etb_state);
+        return 1;
+    }
+    if (len >= 4 && data[0] == 0x1B && data[1] == 0x1E && data[2] == 0x45) {
+        etb_state = 0;
+        ESP_LOGD(TAG, "Consumed: ESC RS E (ETB reset)");
+        return 4;
+    }
 
     /* ── Star ASB enable/disable (1B 17 61 n) ──────────────────────
      * Generic ESC/POS printers don't do automatic status back; strip it. */

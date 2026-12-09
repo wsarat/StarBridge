@@ -80,7 +80,8 @@ If no SSID is saved (first boot) or the setup button is held at boot, the ESP32 
 
 ### Pages / Actions
 
-- **Settings** — Configure printer MAC/IP/port and WiFi SSID/password
+- **Settings** — Configure printer MAC/IP/port and WiFi SSID/password (changing WiFi credentials reboots the bridge to apply them)
+- **Printer Type** — Star passthrough or generic ESC/POS translation; for generic mode, the model name reported to the tablet, paper-present reporting and the status-query rate limit
 - **Scan Network** — Scan the LAN for printers on port 9100; click a row to auto-fill printer fields
 - **Reset Settings** — Erase all saved settings (WiFi, printer) and reboot
 

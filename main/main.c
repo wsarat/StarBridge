@@ -383,7 +383,9 @@ static uint16_t incomplete_command_len(const uint8_t *d, uint16_t len) {
 #define SPLIT_CMD_HOLD_MS 150
 
 static int try_handle_locally(const uint8_t *data, uint16_t len) {
-    if (len < 2) return 0;
+    // Each handler checks its own length; len 1 must still reach the ETB
+    // handler, or a trailing ETB is forwarded without being counted.
+    if (len < 1) return 0;
 
     /* ─── Star-to-ESC/POS translation (generic printer support) ─────
      * In GENERIC_MODE: Star proprietary commands are translated to

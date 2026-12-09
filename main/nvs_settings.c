@@ -145,6 +145,17 @@ void settings_save(const settings_t *s) {
              s->paper_present ? "ON" : "OFF", (unsigned int)s->query_interval_ms);
 }
 
+void settings_save_printer_location(const char *ip, const uint8_t *mac) {
+    if (!s_open) return;
+    if (ip) nvs_set_str(s_handle, "printer_ip", ip);
+    if (mac && (mac[0] || mac[1] || mac[2])) {
+        nvs_set_blob(s_handle, "printer_mac", mac, SETTINGS_MAC_LEN);
+    }
+    nvs_commit(s_handle);
+    ESP_LOGI(TAG, "Saved printer location: ip=%s%s", ip ? ip : "(unchanged)",
+             mac ? " (+mac)" : "");
+}
+
 void settings_reset(settings_t *s) {
     if (s_open) nvs_erase_all(s_handle);
     if (s_open) nvs_commit(s_handle);
