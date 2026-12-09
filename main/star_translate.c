@@ -179,6 +179,34 @@ static bool check_query_rate_limit(void) {
     return true;  // OK to query
 }
 
+/* ─── ASB helpers ───────────────────────────────────────────────── */
+
+// Last ASB sent to the BT client — resent when a status query is rate-limited
+// so the tablet always gets a reply (the SDK blocks waiting for one).
+static uint8_t s_last_asb[STAR_ASB_LEN];
+static bool    s_have_last_asb = false;
+
+// Start a 9-byte ASB frame: raw[0]=0x23 encodes the length (9) for the SDK's
+// fragment decoder, raw[1]=0x86 is the reserved byte real printers send.
+static void asb_init(uint8_t *asb) {
+    memset(asb, 0, STAR_ASB_LEN);
+    asb[0] = 0x23;
+    asb[1] = 0x86;
+}
+
+// Encode the ETB counter into raw[7] the way the SDK decodes it:
+// counter bit0->0x02, bit1->0x04, bit2->0x08, bit3->0x20, bit4->0x40.
+static uint8_t encode_etb(uint8_t c) {
+    return (uint8_t)(((c & 0x01) << 1) | ((c & 0x02) << 1) | ((c & 0x04) << 1) |
+                     ((c & 0x08) << 2) | ((c & 0x10) << 2));
+}
+
+static void send_asb(const uint8_t *asb) {
+    memcpy(s_last_asb, asb, STAR_ASB_LEN);
+    s_have_last_asb = true;
+    bt_spp_send(asb, STAR_ASB_LEN);
+}
+
 /* ─── Send offline ASB (9 bytes) ────────────────────────────────── */
 
 // Send a fixed offline ASB frame to the BT client.
@@ -188,7 +216,7 @@ static void send_offline_asb(void) {
         0x23, 0x86, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
     // raw[2] bit 3 = 0x08 → offline flag set
-    bt_spp_send(offline_asb, OFFLINE_ASB_LEN);
+    send_asb(offline_asb);
 }
 
 /* ─── 9-byte Star ASB (Automatic Status Back) synthesis ─────────────
@@ -224,7 +252,7 @@ int star_translate_handle_dle_eot_response(const uint8_t *resp, int n) {
     if (mode != GENERIC_MODE || !resp || n < 1) return -1;
 
     uint8_t asb[STAR_ASB_LEN];
-    memset(asb, 0, STAR_ASB_LEN);
+    asb_init(asb);
 
     /* Parse the single-byte response (spec: 0xx1xx10b)
      * Bit 3 = offline status (most important for tablets) */
@@ -244,11 +272,11 @@ int star_translate_handle_dle_eot_response(const uint8_t *resp, int n) {
         asb[6] = 0x00;   // paper absent (legacy for hold-print)
     }
 
-    /* Byte 7: ETB counter — use main.c's counter (extern). */
-    asb[7] = (uint8_t)etb_state;
+    /* Byte 7: ETB counter — main.c's counter, in the SDK's bit encoding. */
+    asb[7] = encode_etb(etb_state);
 
     /* Send the synthesized 9-byte Star ASB to the BT client */
-    bt_spp_send(asb, STAR_ASB_LEN);
+    send_asb(asb);
 
     ESP_LOGD(TAG, "Synthesized Star ASB from DLE EOT 0x%02X → offline=%s",
              resp[0], offline ? "YES" : "no");
@@ -268,20 +296,22 @@ void star_translate_synthesize_model_info(uint8_t *out, uint16_t *out_len) {
      * or whatever model string is configured.
      */
 
-    uint8_t prefix_marker[] = { 0x1B, 0x23, 0x2A, 0x2C };
+    static const uint8_t prefix_marker[] = { 0x1B, 0x23, 0x2A, 0x2C };
+    static const char suffix[] = "-UEVer1.0";
     size_t prefix_len = sizeof(prefix_marker);
-    const char *model;
+    char model[sizeof(s_printer_model)];
 
     if (!lock_mutex(100)) {
         *out_len = 0;
         return;
     }
-    model = s_printer_model;
-    size_t mlen = strlen(model);
+    memcpy(model, s_printer_model, sizeof(model));  // copy under lock
     unlock_mutex();
+    model[sizeof(model) - 1] = '\0';
+    size_t mlen = strlen(model);
 
     /* Star format: prefix + model name + "-UEVer1.0" + terminator (0A 00) */
-    size_t suffix_len = sizeof("-UEVer1.0");
+    size_t suffix_len = sizeof(suffix) - 1;  // exclude NUL terminator
 
     if (*out_len < prefix_len + mlen + suffix_len + 2) {
         *out_len = 0;
@@ -291,7 +321,6 @@ void star_translate_synthesize_model_info(uint8_t *out, uint16_t *out_len) {
     memcpy(out, prefix_marker, prefix_len);
     memcpy(out + prefix_len, model, mlen);
 
-    const char *suffix = "-UEVer1.0";
     memcpy(out + prefix_len + mlen, suffix, suffix_len);
 
     /* Star terminator: LF + NUL */
@@ -316,7 +345,8 @@ int star_translate_handle_dle_dc4_response(const uint8_t *resp, int n, uint8_t q
     if (mode != GENERIC_MODE || !resp || n < 1) return -1;
 
     uint8_t asb[STAR_ASB_LEN];
-    memset(asb, 0, STAR_ASB_LEN);
+    asb_init(asb);
+    asb[7] = encode_etb(etb_state);
 
     /* Byte 2: offline bit (always present) */
     if (resp[0] & 0x08) asb[2] |= 0x08;
@@ -328,7 +358,7 @@ int star_translate_handle_dle_dc4_response(const uint8_t *resp, int n, uint8_t q
         if (resp[0] & 0x08) asb[5] |= 0x08;  /* bit 3 = paper empty */
     }
 
-    bt_spp_send(asb, STAR_ASB_LEN);
+    send_asb(asb);
     ESP_LOGD(TAG, "Synthesized Star ASB for DLE DC4 %02X → offline=%s paper_empty=%s",
              query_type, (resp[0] & 0x08) ? "yes" : "no",
              (query_type == 0x01 && (resp[0] & 0x08)) ? "yes" : "no");
@@ -369,7 +399,17 @@ static int query_generic_for_status(uint8_t query_type) {
 
     // Fix #9: Rate-limit status queries to avoid flooding the printer.
     if (!check_query_rate_limit()) {
-        return 0;  // rate-limited, but don't error — tablet already has cached ASB
+        // The SDK blocks until it gets a reply, so answer with the last ASB
+        // (or offline if we have never had one) instead of staying silent.
+        if (s_have_last_asb) {
+            uint8_t asb[STAR_ASB_LEN];
+            memcpy(asb, s_last_asb, STAR_ASB_LEN);
+            asb[7] = encode_etb(etb_state);  // keep ETB counter current
+            send_asb(asb);
+        } else {
+            send_offline_asb();
+        }
+        return 0;
     }
 
     // Check #10: Use cached printer availability before connecting.
@@ -379,7 +419,17 @@ static int query_generic_for_status(uint8_t query_type) {
         return -1;
     }
 
-    if (network_printer_connect() != 0) {
+    // Hold the session lock for the whole check -> send -> read sequence so
+    // the idle reaper or another task can't close the socket under us.
+    network_printer_lock();
+
+    // If a print session is open, query over it (many printers accept only
+    // one TCP client) and leave it open afterwards for the rest of the job.
+    bool session_was_open = network_printer_is_connected();
+    if (session_was_open) {
+        network_printer_drain();  // drop stale bytes so the reply lines up
+    } else if (network_printer_connect() != 0) {
+        network_printer_unlock();
         // Fix #1: Send offline ASB when connect fails (tablet gets response).
         ESP_LOGW(TAG, "Printer connect failed for status query");
         send_offline_asb();
@@ -393,6 +443,7 @@ static int query_generic_for_status(uint8_t query_type) {
     int sent = network_printer_send(probe, sizeof(probe));
     if (sent < 0) {
         network_printer_close();
+        network_printer_unlock();
         send_offline_asb();  // Fix #1: send offline ASB on send failure
         return -1;
     }
@@ -414,8 +465,13 @@ static int query_generic_for_status(uint8_t query_type) {
         send_offline_asb();  // Fix #1: send offline ASB on timeout
     }
 
-    /* Close the session — tablet got its response (synthesized Star ASB). */
-    network_printer_close();
+    /* Close the transient session; keep an existing print session open. */
+    if (session_was_open) {
+        network_printer_touch();
+    } else {
+        network_printer_close();
+    }
+    network_printer_unlock();
     return 0;
 }
 
@@ -428,52 +484,16 @@ static int translate_star_command(const uint8_t *data, uint16_t len) {
 
     if (len < 2 || s_bridge_mode == STARLINE_MODE) return 0;
 
-    /* ── DLE ENQ (error recovery) — 10 05 n ────────────────────
-     * Star tablets send DLE ENQ to recover from errors.
-     * Generic ESC/POS printers don't understand it — just forward
-     * it harmlessly.  (Fix #7: handle explicitly instead of silently
-     * passing through.) */
+    /* DLE ENQ, ESC GS ETX, ESC RS E, ETB, ESC @, ESC I, raster mode etc.
+     * have fixed lengths and are parsed by try_handle_locally() in main.c
+     * (which also keeps the ETB counter).  Only strip what main.c doesn't
+     * know about.  Never guess a length from a parameter byte here. */
 
-    if (len >= 3 && data[0] == 0x10 && data[1] == 0x05) {
-        uint8_t n = data[2];
-        ESP_LOGD(TAG, "Forwarding: DLE ENQ (error recovery), n=%d", n);
-        return -(int)(3 + n);  /* forward: 3 header bytes + n param bytes */
-    }
-
-    /* ── Star ASB enable/disable (ESC GS a = 1B 17 61 n) ──────────
-     * Generic ESC/POS printers don't use ASB (automatic status back).
-     * Star tablets send this to enable/disable automatic status polling.
-     * We just consume (strip) it — no response needed. */
-
-    if (len >= 3 && data[0] == 0x1B && data[1] == 0x17 && data[2] == 0x61) {
-        /* Skip all bytes: 3 header + n parameter */
-        uint8_t n = data[3];  /* usually 0x01 (enable) or 0x00 (disable) */
-        ESP_LOGD(TAG, "Stripped: ESC GS a (Star ASB enable/disable), n=%d", n);
-        return 3 + n;  /* consume all bytes, no response */
-    }
-
-    /* ── Unknown Star prefix (1B 17) — forward to printer ─────────
-     * If we can't classify a Star-specific command, forward it to the
-     * generic printer.  Generic ESC/POS printers will just ignore commands
-     * they don't recognize — this is safe and prevents errors. */
-
-    if (data[0] == 0x1B && len >= 3) {
-        uint8_t b2 = data[1];
-
-        /* GS r (0x17) — printer status for serial interfaces.
-         * Star tablets may send this to query serial interface status.
-         * We forward it; the generic printer ignores it harmlessly. */
-        if (b2 == 0x17) {
-            uint8_t n = data[2];
-            ESP_LOGD(TAG, "Forwarding: GS r (serial status), n=%d", n);
-            return -(int)(3 + n);  /* forward: 3 header bytes + n param bytes */
-        }
-
-        /* Generic Star unknown prefix — forward to printer.
-         * Most escape sequences sent by tablets are harmless to generic printers. */
-        ESP_LOGD(TAG, "Forwarding unknown Star command: 1B %02X", b2);
-        /* Try to forward a reasonable chunk; generic printers ignore unrecognized sequences. */
-        return -(int)(3 + (len >= 4 ? data[2] : 0));
+    /* ── Star ASB enable/disable (1B 17 61 n) ──────────────────────
+     * Generic ESC/POS printers don't do automatic status back; strip it. */
+    if (len >= 4 && data[0] == 0x1B && data[1] == 0x17 && data[2] == 0x61) {
+        ESP_LOGD(TAG, "Stripped: Star ASB enable/disable, n=%d", data[3]);
+        return 4;
     }
 
     /* Unknown command starting with non-0x1B — pass through unchanged. */

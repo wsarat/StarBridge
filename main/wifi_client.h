@@ -20,6 +20,16 @@ bool wifi_is_setup_mode(void);
 esp_netif_t *wifi_get_sta_netif(void);
 
 /* ── Network printer: on-demand connect, query, and close ───────────── */
+// Recursive lock around the shared print-session socket.  All
+// network_printer_* session calls take it internally; hold it yourself only
+// to make a multi-step sequence (check -> connect -> send -> read) atomic.
+void network_printer_lock(void);
+void network_printer_unlock(void);
+
+// Find the printer by its saved MAC and update the cached IP.  Slow
+// (subnet scan); background tasks only.  Returns 0 if found.
+int  network_printer_rediscover(void);
+
 // Connect to target printer on LAN (port 9100). Cached IP used first,
 // then MAC-scan fallback.  Returns 0 on success, -1 otherwise.
 int  network_printer_connect(void);

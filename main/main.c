@@ -221,7 +221,11 @@ static void send_printer_offline_asb(void);
  */
 static int query_printer_asb(void) {
     uint8_t asb[ASB_STATUS_LEN];
-    int n = network_printer_query_status(asb, sizeof(asb));
+    int n = -1;
+    // Skip the connect (and its timeout) when the probe says it's down.
+    if (network_printer_available_flag()) {
+        n = network_printer_query_status(asb, sizeof(asb));
+    }
 
     if (n >= ASB_STATUS_LEN && asb[0] == 0x23) {
 #if !RELAY_REAL_PAPER_PRESENT
@@ -265,11 +269,34 @@ static void send_printer_offline_asb(void) {
  * Returns true on success; on failure an offline ASB is reported to the BT
  * client so the app can notify the user / retry.
  */
+// Set at the start of each buffer pass so a failing job reports offline to
+// the BT client once, not once per forwarded chunk (unrequested status
+// frames can get mixed in with the replies the SDK is waiting for).
+static bool s_offline_reported_this_pass = false;
+
+static void report_offline_once(void) {
+    if (!s_offline_reported_this_pass) {
+        s_offline_reported_this_pass = true;
+        send_printer_offline_asb();
+    }
+}
+
 static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
+    // Fail fast when the last probe found the printer down: connecting here
+    // can block for 5-30 s (connect timeout + MAC scan) per chunk, while BT
+    // data piles up and is dropped.  Rediscovery runs in status_check_task.
+    if (!network_printer_is_connected() && !network_printer_available_flag()) {
+        ESP_LOGW(TAG, "Printer offline (probe) - not forwarding %d bytes", len);
+        report_offline_once();
+        return false;
+    }
+
+    network_printer_lock();
     if (!network_printer_is_connected()) {
         if (network_printer_connect() != 0) {
+            network_printer_unlock();
             ESP_LOGE(TAG, "Network printer unavailable - reporting offline to BT client");
-            send_printer_offline_asb();
+            report_offline_once();
             return false;
         }
     } else {
@@ -278,9 +305,10 @@ static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
     }
 
     int sent = network_printer_send(data, len);
+    network_printer_unlock();
     if (sent < 0) {
         ESP_LOGE(TAG, "Failed to forward %d bytes - reporting offline to BT client", len);
-        send_printer_offline_asb();
+        report_offline_once();
         return false;
     }
 
@@ -308,15 +336,49 @@ static bool forward_to_wifi_printer(const uint8_t *data, uint16_t len) {
 // data is merged with control commands like ETB + ESC GS ETX s=4.
 static uint16_t find_next_command_boundary(const uint8_t *data, uint16_t len, uint16_t start) {
     for (uint16_t i = start + 1; i < len; i++) {
+        // A lone ESC/DLE as the very last byte may be the start of a command
+        // split across BT packets — stop here so it can be held back.
+        if ((data[i] == 0x1B || data[i] == 0x10) && i + 1 == len) return i;
         if (data[i] == 0x17) return i; // ETB
-        if (data[i] == 0x10 && i + 1 < len && data[i+1] == 0x04) return i; // DLE E4
+        if (data[i] == 0x10 && i + 1 < len &&
+            (data[i+1] == 0x04 || data[i+1] == 0x05 || data[i+1] == 0x18)) return i; // DLE EOT/ENQ/DC4
         if (data[i] == 0x1B && i + 1 < len) {
             uint8_t b2 = data[i+1];
-            if (b2 == 0x1D || b2 == 0x23 || b2 == 0x2A || b2 == 0x1E || b2 == 0x06 || b2 == 0x40 || b2 == 0x49) return i;
+            if (b2 == 0x1D || b2 == 0x23 || b2 == 0x2A || b2 == 0x1E || b2 == 0x06 ||
+                b2 == 0x40 || b2 == 0x49 || b2 == 0x17) return i;
         }
     }
     return len;
 }
+
+// If data starts with a prefix of a command that try_handle_locally() (or the
+// translator) parses, return how many bytes are needed to recognise it.
+// Returns 0 when the command is complete or the bytes aren't a known command.
+// Used to hold back a command split across two BT packets instead of
+// forwarding its first half to the printer as print data.
+static uint16_t incomplete_command_len(const uint8_t *d, uint16_t len) {
+    uint16_t need = 0;
+    if (d[0] == 0x10) {
+        if (len < 2) return 2;
+        if (d[1] == 0x04 || d[1] == 0x05 || d[1] == 0x18) need = 3;
+    } else if (d[0] == 0x1B) {
+        if (len < 2) return 2;
+        switch (d[1]) {
+        case 0x1D: if (len < 3) return 3; if (d[2] == 0x03) need = 6; break;
+        case 0x23: if (len < 3) return 3; if (d[2] == 0x2A) need = 5; break;
+        case 0x2A: if (len < 3) return 3; if (d[2] == 0x72) need = 4; break;
+        case 0x1E: if (len < 3) return 3; if (d[2] == 0x45) need = 4; break;
+        case 0x17: if (len < 3) return 3; if (d[2] == 0x61) need = 4; break;
+        case 0x06: case 0x49: need = 3; break;
+        default: break;
+        }
+    }
+    return (len < need) ? need : 0;
+}
+
+// How long to wait for the rest of a split command before giving up and
+// processing what we have.
+#define SPLIT_CMD_HOLD_MS 150
 
 static int try_handle_locally(const uint8_t *data, uint16_t len) {
     if (len < 2) return 0;
@@ -497,31 +559,57 @@ bool network_printer_available_flag(void) {
  * open — many receipt printers accept only one TCP client at a time and a
  * concurrent probe would either fail or steal the session.
  */
+#define REDISCOVER_INTERVAL_S 60
+
 static void status_check_task(void *arg) {
     (void)arg;
-    int seconds = 0;
+    int seconds = 5;               // probe immediately at startup
+    int since_rediscover = REDISCOVER_INTERVAL_S;
 
     while (1) {
         // 1 Hz: reap an idle session so other devices can use the printer.
+        // Locked so the BT task can't be mid-send on the socket we close.
+        network_printer_lock();
         if (network_printer_session_idle_expired()) {
             ESP_LOGI(TAG, "Printer session idle %dms - closing so others can connect",
                      NETWORK_PRINTER_IDLE_TIMEOUT_MS);
             network_printer_close();
         }
+        network_printer_unlock();
 
-        // 5 Hz... every 5 s: lightweight availability probe.
+        if (since_rediscover < REDISCOVER_INTERVAL_S) since_rediscover++;
+
+        // Every 5 s: lightweight availability probe.
         if (++seconds >= 5) {
             seconds = 0;
+            // Hold the lock across check + probe so the BT task can't open a
+            // print session while the probe's own socket is connected (many
+            // printers accept only one TCP client).
+            network_printer_lock();
+            bool avail;
             if (network_printer_is_connected()) {
                 // Session already proves reachability; don't open a 2nd socket.
-                s_printer_available = true;
+                avail = true;
             } else {
-                bool avail = network_printer_is_available();
-                if (avail != s_printer_available) {
-                    ESP_LOGI(TAG, "Network printer %s", avail ? "available" : "OFFLINE");
-                }
-                s_printer_available = avail;
+                avail = network_printer_is_available();
             }
+            network_printer_unlock();
+
+            // Cached IP not answering: the printer may have a new DHCP lease.
+            // Look it up by MAC here, in the background, rather than at
+            // print time in the BT task.
+            if (!avail && since_rediscover >= REDISCOVER_INTERVAL_S) {
+                since_rediscover = 0;
+                ESP_LOGI(TAG, "Printer not answering - rediscovering by MAC");
+                if (network_printer_rediscover() == 0) {
+                    avail = network_printer_is_available();
+                }
+            }
+
+            if (avail != s_printer_available) {
+                ESP_LOGI(TAG, "Network printer %s", avail ? "available" : "OFFLINE");
+            }
+            s_printer_available = avail;
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -535,10 +623,20 @@ static void bt_receive_task(void *arg) {
     uint16_t buf_len = 0;
     uint8_t *data = NULL;
     uint16_t len = 0;
+    // A split command is waiting at the start of buf for its remaining bytes.
+    bool holding_tail = false;
+    TickType_t hold_since = 0;
+
+    if (!buf) {
+        ESP_LOGE(TAG, "Out of memory for BT receive buffer");
+        vTaskDelete(NULL);
+        return;
+    }
 
     while (1) {
         if (bt_spp_receive(&data, &len, 20) == 0 && data) {
             log_hex("BT_RX", data, len);
+            holding_tail = false;   // new bytes: re-parse on the next idle gap
 
             if (buf_len + len <= BUF_SIZE) {
                 memcpy(buf + buf_len, data, len);
@@ -555,6 +653,13 @@ static void bt_receive_task(void *arg) {
             }
             bt_spp_free(data);
         } else {
+            // Waiting for the rest of a split command: give it a little time,
+            // then process what we have (it may just be print data).
+            bool flush_tail = holding_tail &&
+                (xTaskGetTickCount() - hold_since) >= pdMS_TO_TICKS(SPLIT_CMD_HOLD_MS);
+            if (holding_tail && !flush_tail) continue;
+            holding_tail = false;
+
             if (buf_len > 0) {
                 // Track SPP connection state to reset session flags on reconnect
                 static bool spp_was_connected = false;
@@ -578,12 +683,25 @@ static void bt_receive_task(void *arg) {
                 //        (e.g., endCheckedBlock initial commands packed in
                 //        the same buffer as receipt text).
                 uint16_t pos = 0;
+                s_offline_reported_this_pass = false;
                 while (pos < buf_len) {
-                    int consumed = try_handle_locally(buf + pos, buf_len - pos);
+                    uint16_t remaining = buf_len - pos;
+                    if (!flush_tail && incomplete_command_len(buf + pos, remaining)) {
+                        // Keep the partial command for the next packet.
+                        memmove(buf, buf + pos, remaining);
+                        holding_tail = true;
+                        hold_since = xTaskGetTickCount();
+                        ESP_LOGI(TAG, "Holding %d-byte partial command", remaining);
+                        break;
+                    }
+                    int consumed = try_handle_locally(buf + pos, remaining);
                     if (consumed > 0) {
-                        pos += consumed;
+                        // Never step past the data actually received.
+                        pos += (consumed > remaining) ? remaining : (uint16_t)consumed;
                     } else if (consumed < 0) {
-                        uint16_t fwd_len = -consumed;
+                        // Variable-length commands derive their length from a
+                        // parameter byte; cap it so we never read past buf_len.
+                        uint16_t fwd_len = (-consumed > remaining) ? remaining : (uint16_t)(-consumed);
                         log_hex("WIFI_CMD", buf + pos, fwd_len);
                         forward_to_wifi_printer(buf + pos, fwd_len);
                         pos += fwd_len;
@@ -595,7 +713,7 @@ static void bt_receive_task(void *arg) {
                         pos = boundary;
                     }
                 }
-                buf_len = 0;
+                buf_len = holding_tail ? (buf_len - pos) : 0;
             }
         }
     }

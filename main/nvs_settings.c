@@ -41,6 +41,11 @@ void settings_load(settings_t *s) {
     s->printer_port = SETTINGS_DEFAULT_PORT;
     strncpy(s->printer_ip, SETTINGS_DEFAULT_IP, sizeof(s->printer_ip) - 1);
     s->printer_ip[sizeof(s->printer_ip) - 1] = 0;
+    // Defaults for keys that may not exist in NVS yet (first boot, or
+    // firmware upgraded from before these settings existed).  Must match
+    // settings_reset().
+    s->paper_present = true;
+    s->query_interval_ms = 500;
 
     if (!s_open) return;
 
@@ -86,7 +91,10 @@ void settings_load(settings_t *s) {
     s->printer_model[sizeof(s->printer_model) - 1] = 0;
 
     /* Translation layer runtime config */
-    nvs_get_u8(s_handle, "paper_present", (uint8_t *)&s->paper_present);
+    uint8_t paper = 1;
+    if (nvs_get_u8(s_handle, "paper_present", &paper) == ESP_OK) {
+        s->paper_present = (paper != 0);
+    }
     nvs_get_u32(s_handle, "query_interval_ms", &s->query_interval_ms);
     if (s->query_interval_ms == 0) s->query_interval_ms = 500;  // default 500ms
 

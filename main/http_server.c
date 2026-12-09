@@ -326,8 +326,10 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_restart();
     } else {
+        // Drop the current session so the next print connects with the new
+        // settings.  Don't connect here: that can block the web server for
+        // up to ~30 s (MAC scan) and races the BT task for the socket.
         network_printer_close();
-        network_printer_connect();
     }
 
     return ESP_OK;

@@ -3,6 +3,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -40,6 +41,20 @@ static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_MAX_RETRY CONFIG_ESP_WIFI_MAX_RETRY
 
 static int printer_sock = -1;
+
+/* printer_sock is used by the BT task (print forwarding), the status task
+ * (idle reaper / probe), the translator and the HTTP server.  Every access
+ * goes through this recursive mutex so a socket can't be closed, and its fd
+ * number reused, while another task is in the middle of using it. */
+static SemaphoreHandle_t s_sock_mutex = NULL;
+
+void network_printer_lock(void) {
+    if (s_sock_mutex) xSemaphoreTakeRecursive(s_sock_mutex, portMAX_DELAY);
+}
+
+void network_printer_unlock(void) {
+    if (s_sock_mutex) xSemaphoreGiveRecursive(s_sock_mutex);
+}
 static esp_netif_t *s_sta_netif = NULL;
 static bool s_setup_mode = false;
 static bool s_common_inited = false;
@@ -76,6 +91,7 @@ static void wifi_common_init(void) {
     if (s_common_inited) return;
     s_common_inited = true;
 
+    s_sock_mutex = xSemaphoreCreateRecursiveMutex();
     s_wifi_event_group = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -205,7 +221,16 @@ static int connect_and_remember(const char *ip, settings_t *s) {
     return 0;
 }
 
+static int network_printer_connect_locked(void);
+
 int network_printer_connect(void) {
+    network_printer_lock();
+    int r = network_printer_connect_locked();
+    network_printer_unlock();
+    return r;
+}
+
+static int network_printer_connect_locked(void) {
     if (printer_sock >= 0) {
         ESP_LOGW(TAG, "Already connected to printer");
         return 0;
@@ -394,10 +419,6 @@ int network_printer_scan(uint32_t base_ip, uint32_t netmask,
     }
 
     ESP_LOGI(TAG, "Scan finished: %d printers found", count);
-
-    // Close any stale printer socket from before the scan
-    network_printer_close();
-
     return count;
 #undef SCAN_BATCH
 }
@@ -485,7 +506,9 @@ int network_printer_find_by_mac(const uint8_t *mac, char *ip_out, size_t ip_len)
 // ── Send / Read / Close / Drain ──────────────────────────────────
 
 int network_printer_send(const uint8_t *data, uint16_t len) {
+    network_printer_lock();
     if (printer_sock < 0) {
+        network_printer_unlock();
         ESP_LOGW(TAG, "Not connected to printer");
         return -1;
     }
@@ -497,18 +520,22 @@ int network_printer_send(const uint8_t *data, uint16_t len) {
             ESP_LOGE(TAG, "Failed to send to printer: errno %d", errno);
             close(printer_sock);
             printer_sock = -1;
+            network_printer_unlock();
             return -1;
         }
         sent += ret;
     }
 
     network_printer_touch();   // keep the idle reaper from closing mid-job
+    network_printer_unlock();
     ESP_LOGI(TAG, "Sent %d bytes to printer", sent);
     return sent;
 }
 
 int network_printer_read(uint8_t *buf, uint16_t bufsize) {
+    network_printer_lock();
     if (printer_sock < 0) {
+        network_printer_unlock();
         ESP_LOGW(TAG, "Not connected to printer");
         return -1;
     }
@@ -517,13 +544,13 @@ int network_printer_read(uint8_t *buf, uint16_t bufsize) {
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     int ret = recv(printer_sock, buf, bufsize, 0);
-    if (ret < 0) {
-        return 0;
-    }
     if (ret == 0) {
         ESP_LOGW(TAG, "Printer closed connection");
         close(printer_sock);
         printer_sock = -1;
+    }
+    network_printer_unlock();
+    if (ret <= 0) {
         return 0;
     }
 
@@ -532,25 +559,35 @@ int network_printer_read(uint8_t *buf, uint16_t bufsize) {
 }
 
 void network_printer_drain(void) {
-    if (printer_sock < 0) return;
+    network_printer_lock();
+    if (printer_sock < 0) {
+        network_printer_unlock();
+        return;
+    }
     uint8_t drain_buf[64];
     struct timeval tv = { .tv_sec = 0, .tv_usec = 10000 };
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     while (recv(printer_sock, drain_buf, sizeof(drain_buf), 0) > 0) { }
     struct timeval tv_normal = { .tv_sec = 0, .tv_usec = 200000 };
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_normal, sizeof(tv_normal));
+    network_printer_unlock();
 }
 
 void network_printer_close(void) {
+    network_printer_lock();
     if (printer_sock >= 0) {
         close(printer_sock);
         printer_sock = -1;
         ESP_LOGI(TAG, "Printer connection closed");
     }
+    network_printer_unlock();
 }
 
 bool network_printer_is_connected(void) {
-    return printer_sock >= 0;
+    network_printer_lock();
+    bool c = printer_sock >= 0;
+    network_printer_unlock();
+    return c;
 }
 
 /* ── Session idle tracking ────────────────────────────────────────── *
@@ -681,20 +718,45 @@ bool network_printer_is_available(void) {
     return ok;
 }
 
+// ── Background rediscovery (status task) ─────────────────────────
+// When the cached IP stops answering, look the printer up by its saved MAC
+// and store the new IP, so print-time connects don't have to scan.
+// Slow (up to ~25 s): call only from a background task, never the BT task.
+int network_printer_rediscover(void) {
+    settings_t s;
+    settings_load(&s);
+    if (!(s.printer_mac[0] || s.printer_mac[1] || s.printer_mac[2])) return -1;
+
+    char found_ip[16] = {0};
+    if (network_printer_find_by_mac(s.printer_mac, found_ip, sizeof(found_ip)) != 0) {
+        return -1;
+    }
+    if (strcmp(s.printer_ip, found_ip) != 0) {
+        ESP_LOGI(TAG, "Printer moved: %s -> %s", s.printer_ip, found_ip);
+        strncpy(s.printer_ip, found_ip, sizeof(s.printer_ip) - 1);
+        s.printer_ip[sizeof(s.printer_ip) - 1] = 0;
+        settings_save(&s);
+    }
+    return 0;
+}
+
 // ── Model info query / cache ─────────────────────────────────────
 
 static uint8_t cached_model_info[MODEL_INFO_MAX_SIZE];
 static uint16_t cached_model_info_len = 0;
 
 int network_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
-    if (!network_printer_is_connected()) {
+    network_printer_lock();
+    if (printer_sock < 0) {
+        network_printer_unlock();
         ESP_LOGW(TAG, "Not connected to printer, cannot query model info");
         return -1;
     }
 
     const uint8_t cmd[] = {0x1B, 0x23, 0x2A, 0x0A, 0x00};
     int sent = network_printer_send(cmd, sizeof(cmd));
-    if (sent < 0) {
+    if (sent < 0 || printer_sock < 0) {
+        network_printer_unlock();
         ESP_LOGE(TAG, "Failed to send model info query");
         return -1;
     }
@@ -706,6 +768,7 @@ int network_printer_query_model_info(uint8_t *buf, uint16_t bufsize) {
 
     struct timeval tv_normal = { .tv_sec = 0, .tv_usec = 200000 };
     setsockopt(printer_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_normal, sizeof(tv_normal));
+    network_printer_unlock();
 
     if (n < 0) {
         ESP_LOGW(TAG, "No model info response from printer");
