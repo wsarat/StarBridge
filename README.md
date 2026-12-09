@@ -41,16 +41,22 @@ Make the bridge work with any common WiFi receipt printer (e.g. Chinese thermal 
 - Map Star status polling (ASB) to commands understood by common printers
 - Support for printers like: XPRINTER, Koolertron, MUNBYN, Star TSP143 (already works), etc.
 
-### Phase 2 — Native Star TSP Emulation (port 9100)
-Add the ability to run a TCP server on port 9100 so the ESP32 itself acts as a Star TSP100IV WiFi printer:
-- Accept raw TCP connections on port 9100
-- Respond with valid Star ASB status packets
-- Forward print data to Bluetooth-connected devices or directly to a receipt printer
-- This would allow apps that only support WiFi Star printers to work without a real Star printer
+### Phase 2 — Native Star TSP Emulation (port 9100) — in progress
+The bridge can also act as a Star WiFi printer: enable **Also act as a WiFi Star printer** in the web UI (Printer Type card; restarts the bridge). Apps that print to a Star printer over raw TCP port 9100 can then use the bridge's IP address. Data goes through the same parser as Bluetooth (status queries answered, print data forwarded in Star or generic mode), one client at a time.
 
-### Phase 3 — Web Config Improvements
+Done:
+- TCP server on port 9100 sharing the Bluetooth command path (`frontend.h`), replies sent back over TCP
+- Jobs from TCP clients appear in the job log
+
+Still to do (needs captures from a real Star LAN printer / app):
+- Printer discovery: apps that search the network for Star printers won't find the bridge yet; enter its IP manually
+- Any extra ports or status channels Star apps use besides 9100
+- Testing with real WiFi Star apps
+
+### Phase 3 — Web Config Improvements — done
 - Firmware OTA updates
 - Print job logging / debugging
+- Live status, test print, admin password, mDNS name
 
 ## Hardware
 

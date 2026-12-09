@@ -27,6 +27,7 @@
 #include "esp_heap_caps.h"
 #include "mbedtls/base64.h"
 #include "esp_ota_ops.h"
+#include "tcp_server.h"
 
 static const char *TAG = "httpd";
 
@@ -191,7 +192,8 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         "\"bridge_mode\":%d,"
         "\"printer_model\":\"%s\","
         "\"paper_present\":%s,"
-        "\"query_interval_ms\":%u"
+        "\"query_interval_ms\":%u,"
+        "\"tcp_server\":%s"
         "}\n",
         s_current_settings.printer_mac_str,
         esc_ip,
@@ -200,7 +202,8 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         s_current_settings.bridge_mode,
         esc_model,
         s_current_settings.paper_present ? "true" : "false",
-        (unsigned int)s_current_settings.query_interval_ms);
+        (unsigned int)s_current_settings.query_interval_ms,
+        s_current_settings.tcp_server_enabled ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, n);
     return ESP_OK;
@@ -382,6 +385,8 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
 
     if (json_get_bool(content, "paper_present", &flag)) new.paper_present = flag;
 
+    if (json_get_bool(content, "tcp_server", &flag)) new.tcp_server_enabled = flag;
+
     if (json_get_int(content, "query_interval_ms", &num)) {
         if (num < 100) num = 100;      // min 100 ms
         if (num > 60000) num = 60000;  // max 60 s
@@ -409,7 +414,9 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     // changed, or in setup mode once an SSID is set.
     bool wifi_changed = strcmp(old.wifi_ssid, new.wifi_ssid) != 0 ||
                         strcmp(old.wifi_pass, new.wifi_pass) != 0;
-    bool reboot = wifi_is_setup_mode() ? (new.wifi_ssid[0] != 0) : wifi_changed;
+    // The port 9100 server is started at boot, so toggling it needs a restart too.
+    bool restart_needed = wifi_changed || (old.tcp_server_enabled != new.tcp_server_enabled);
+    bool reboot = wifi_is_setup_mode() ? (new.wifi_ssid[0] != 0) : restart_needed;
 
     const char *resp = reboot ? "{\"status\":\"ok\",\"reboot\":true}\n"
                               : "{\"status\":\"ok\"}\n";
@@ -417,7 +424,7 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     httpd_resp_send(req, resp, strlen(resp));
 
     if (reboot) {
-        ESP_LOGW(TAG, "WiFi settings changed - rebooting to apply");
+        ESP_LOGW(TAG, "Settings need a restart - rebooting to apply");
         vTaskDelay(pdMS_TO_TICKS(500));   // let the response go out
         esp_restart();
     } else {
@@ -486,6 +493,11 @@ static esp_err_t api_status_get_handler(httpd_req_t *req) {
     OUT("\"bt\":{\"name\":\"%s\",\"ready\":%s,\"connected\":%s,\"client\":\"%s\"},",
         bt_get_printer_name(), bt_spp_is_ready() ? "true" : "false",
         bt_spp_is_connected() ? "true" : "false", client);
+
+    // Phase 2 server
+    OUT("\"tcp_server\":{\"enabled\":%s,\"running\":%s,\"port\":%d,\"client\":\"%s\"},",
+        s_current_settings.tcp_server_enabled ? "true" : "false",
+        tcp_server_running() ? "true" : "false", TCP_SERVER_PORT, tcp_server_client());
 
     // Last status reply sent to a client
     uint8_t asb[9];
@@ -788,6 +800,9 @@ static const char s_index_html[] =
 "<label for='interval'>Min. ms between status queries</label>"
 "<input type='number' id='interval' min='100' max='60000' placeholder='500'>"
 "</div>"
+"<label class='check'><input type='checkbox' id='tcpsrv'> Also act as a WiFi Star printer (TCP port 9100, beta)</label>"
+"<p class='muted' style='margin:-6px 0 12px'>For apps that print to a Star printer over WiFi: enter the bridge's IP "
+"address in the app. Changing this restarts the bridge.</p>"
 "<div class='btn-group'>"
 "<button class='btn btn-primary' onclick='saveSettings()'>Save</button>"
 "</div>"
@@ -856,6 +871,7 @@ static const char s_index_html[] =
 "document.getElementById('model').value=d.printer_model||'';"
 "document.getElementById('paper').checked=!!d.paper_present;"
 "document.getElementById('interval').value=d.query_interval_ms||500;"
+"document.getElementById('tcpsrv').checked=!!d.tcp_server;"
 "modeChanged();"
 "}"
 "function modeChanged(){"
@@ -877,11 +893,12 @@ static const char s_index_html[] =
 "bridge_mode:parseInt(v('mode'))||0,"
 "printer_model:v('model'),"
 "paper_present:document.getElementById('paper').checked,"
-"query_interval_ms:parseInt(v('interval'))||500"
+"query_interval_ms:parseInt(v('interval'))||500,"
+"tcp_server:document.getElementById('tcpsrv').checked"
 "});"
 "const d=await api('/api/settings',{method:'PUT',body});"
 "if(d.status==='ok'){"
-"show('ok',d.reboot?'Saved. Rebooting to apply WiFi settings...':'Saved.');"
+"show('ok',d.reboot?'Saved. Restarting the bridge to apply...':'Saved.');"
 "if(!d.reboot)setTimeout(()=>sts.forEach(s=>s.style.display='none'),3000);"
 "loadInfo()}"
 "else{show('err','Error: '+(d.error||'unknown'))}"
@@ -955,6 +972,7 @@ static const char s_index_html[] =
 "['Mode',p.mode==1?'Generic ESC/POS':'Star'],"
 "['Last status',ls?dot(ls.error?'bad':'ok')+esc(ls.text)+' <span class=\"muted\">('+ago(ls.age_s)+' ago)</span>':'<span class=\"muted\">none yet</span>'],"
 "['Bluetooth',dot(b.connected?'ok':(b.ready?'warn':'bad'))+(b.connected?'connected '+esc(b.client):(b.ready?'waiting for tablet':'starting'))+' \u00b7 '+esc(b.name)],"
+"['WiFi printer',!d.tcp_server.enabled?'<span class=\"muted\">off</span>':(d.tcp_server.running?dot(d.tcp_server.client?'ok':'warn')+'port '+d.tcp_server.port+(d.tcp_server.client?' \u00b7 client '+esc(d.tcp_server.client):' \u00b7 waiting for app'):dot('bad')+'not running')],"
 "['WiFi',d.setup_mode?'setup mode (access point)':dot(w.connected?'ok':'bad')+(w.connected?esc(w.ssid)+' \u00b7 '+w.ip+' \u00b7 '+w.rssi+' dBm':'not connected')],"
 "['Uptime',ago(d.uptime_s)+' \u00b7 free RAM '+Math.round(d.free_heap/1024)+' KB']"
 "];"

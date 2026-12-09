@@ -178,6 +178,9 @@ void settings_load(settings_t *s) {
         s->paper_present = (paper != 0);
     }
     nvs_get_u32(s_handle, "query_interval_ms", &s->query_interval_ms);
+
+    uint8_t tcp = 0;
+    if (nvs_get_u8(s_handle, "tcp_server", &tcp) == ESP_OK) s->tcp_server_enabled = (tcp != 0);
     if (s->query_interval_ms == 0) s->query_interval_ms = 500;  // default 500ms
 
     if (s->printer_mac_str[0]) {
@@ -217,6 +220,7 @@ void settings_save(const settings_t *s) {
     /* Translation layer runtime config */
     nvs_set_u8(s_handle, "paper_present", (uint8_t)s->paper_present);
     nvs_set_u32(s_handle, "query_interval_ms", s->query_interval_ms);
+    nvs_set_u8(s_handle, "tcp_server", s->tcp_server_enabled ? 1 : 0);
 
     nvs_commit(s_handle);
 

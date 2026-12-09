@@ -34,6 +34,9 @@ typedef struct {
     /* Translation layer runtime config (persisted in NVS) */
     bool     paper_present;       // true = report paper present (prevents hold-print stalls)
     uint32_t query_interval_ms;   // min ms between status queries (rate limit)
+
+    /* Phase 2: also act as a WiFi Star printer on TCP port 9100 */
+    bool     tcp_server_enabled;
 } settings_t;
 
 void settings_init(void);

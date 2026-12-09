@@ -14,6 +14,9 @@
 #include "led_status.h"
 #include "job_log.h"
 #include "client_io.h"
+#include "frontend.h"
+#include "tcp_server.h"
+#include "freertos/semphr.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_ota_ops.h"
@@ -643,7 +646,7 @@ static void status_check_task(void *arg) {
     }
 }
 
-#define BUF_SIZE 16384
+#define BT_BUF_SIZE 16384
 
 /*
  * Parse buf[0..*buf_len): handle local commands, forward the rest to WiFi.
@@ -658,18 +661,9 @@ static void status_check_task(void *arg) {
  * Unless flush_tail is set, a command cut off at the end of the buffer is
  * moved to the front of buf and kept (*buf_len = its length); returns true
  * in that case.  Otherwise *buf_len becomes 0 and it returns false.
+ * Caller holds s_process_mutex and has set s_client_send.
  */
 static bool process_buffer(uint8_t *buf, uint16_t *buf_len, bool flush_tail) {
-    // New BT client: reset per-connection state.
-    static uint32_t last_conn_id = 0;
-    uint32_t conn_id = bt_spp_connection_id();
-    if (conn_id != last_conn_id) {
-        last_conn_id = conn_id;
-        etb_state = 0;
-        ESP_LOGI(TAG, "New BT client connected, resolving model info");
-        resolve_model_info(bt_spp_get_client_mac());
-    }
-
     uint16_t len = *buf_len;
     uint16_t pos = 0;
     s_offline_reported_this_pass = false;
@@ -706,55 +700,93 @@ static bool process_buffer(uint8_t *buf, uint16_t *buf_len, bool flush_tail) {
     return false;
 }
 
-static void bt_receive_task(void *arg) {
-    uint8_t *buf = malloc(BUF_SIZE);
-    uint16_t buf_len = 0;
-    uint8_t *data = NULL;
-    uint16_t len = 0;
-    // A split command is waiting at the start of buf for its remaining bytes.
-    bool holding_tail = false;
-    TickType_t hold_since = 0;
+/* ── Frontends (see frontend.h) ───────────────────────────────────── */
 
-    if (!buf) {
+// One frontend is processed at a time: the parser state (ETB counter, model
+// info, reply channel) and the printer session are shared.
+static SemaphoreHandle_t s_process_mutex = NULL;
+
+bool frontend_init(frontend_t *f, const char *source, client_send_fn send, uint16_t buf_size) {
+    memset(f, 0, sizeof(*f));
+    f->source = source;
+    f->send = send;
+    f->buf_size = buf_size;
+    f->buf = malloc(buf_size);
+    return f->buf != NULL;
+}
+
+static void frontend_process(frontend_t *f, bool flush_tail) {
+    xSemaphoreTake(s_process_mutex, portMAX_DELAY);
+
+    // New connection (on any frontend): reset per-connection state.
+    static uint32_t last_conn_key = 0;
+    if (f->conn_key != last_conn_key) {
+        last_conn_key = f->conn_key;
+        etb_state = 0;
+        ESP_LOGI(TAG, "New %s client %s, resolving model info", f->source, f->client);
+        resolve_model_info(f->client_mac);
+    }
+
+    s_client_send = f->send;
+    f->holding_tail = process_buffer(f->buf, &f->buf_len, flush_tail);
+    if (f->holding_tail) f->hold_since = xTaskGetTickCount();
+    s_client_send = bt_spp_send;
+
+    xSemaphoreGive(s_process_mutex);
+}
+
+void frontend_on_data(frontend_t *f, const uint8_t *data, uint16_t len) {
+    job_log_note_rx(f->source, f->client, data, len);
+    f->holding_tail = false;   // new bytes: re-parse on the next idle gap
+
+    if (f->buf_len + len > f->buf_size) {
+        // Continuous stream (e.g. a large raster receipt) filled the buffer.
+        // Run it through the normal parser rather than forwarding it raw, so
+        // commands inside it are still handled.
+        ESP_LOGI(TAG, "%s buffer full, processing %d bytes", f->source, f->buf_len);
+        frontend_process(f, false);   // may keep a short tail
+    }
+    if (f->buf_len + len <= f->buf_size) {
+        memcpy(f->buf + f->buf_len, data, len);
+        f->buf_len += len;
+    } else {
+        ESP_LOGE(TAG, "Dropping %d-byte %s packet (larger than buffer)", len, f->source);
+    }
+}
+
+void frontend_on_idle(frontend_t *f, bool force) {
+    if (f->buf_len == 0) return;
+    // Waiting for the rest of a split command: give it a little time, then
+    // process what we have (it may just be print data).
+    bool flush_tail = force || (f->holding_tail &&
+        (xTaskGetTickCount() - f->hold_since) >= pdMS_TO_TICKS(SPLIT_CMD_HOLD_MS));
+    if (f->holding_tail && !flush_tail) return;
+    frontend_process(f, flush_tail);
+}
+
+static void bt_receive_task(void *arg) {
+    (void)arg;
+    static frontend_t bt;
+    if (!frontend_init(&bt, "BT", bt_spp_send, BT_BUF_SIZE)) {
         ESP_LOGE(TAG, "Out of memory for BT receive buffer");
         vTaskDelete(NULL);
         return;
     }
 
+    uint8_t *data = NULL;
+    uint16_t len = 0;
     while (1) {
         if (bt_spp_receive(&data, &len, 20) == 0 && data) {
             log_hex("BT_RX", data, len);
-            {
-                char mac_str[18] = "";
-                const uint8_t *m = bt_spp_get_client_mac();
-                if (m) settings_mac_to_str(m, mac_str, sizeof(mac_str));
-                job_log_note_rx("BT", mac_str, data, len);
-            }
-            holding_tail = false;   // new bytes: re-parse on the next idle gap
-
-            if (buf_len + len > BUF_SIZE) {
-                // Continuous stream (e.g. a large raster receipt) filled the
-                // buffer.  Run it through the normal parser rather than
-                // forwarding it raw, so commands inside it are still handled.
-                ESP_LOGI(TAG, "Buffer full, processing %d bytes", buf_len);
-                process_buffer(buf, &buf_len, false);   // may keep a short tail
-            }
-            if (buf_len + len <= BUF_SIZE) {
-                memcpy(buf + buf_len, data, len);
-                buf_len += len;
-            } else {
-                ESP_LOGE(TAG, "Dropping %d-byte BT packet (larger than buffer)", len);
-            }
+            // Per-connection identity (conn id changes on every connect).
+            bt.conn_key = bt_spp_connection_id();
+            bt.client_mac = bt_spp_get_client_mac();
+            bt.client[0] = 0;
+            if (bt.client_mac) settings_mac_to_str(bt.client_mac, bt.client, sizeof(bt.client));
+            frontend_on_data(&bt, data, len);
             bt_spp_free(data);
-        } else if (buf_len > 0) {
-            // Waiting for the rest of a split command: give it a little time,
-            // then process what we have (it may just be print data).
-            bool flush_tail = holding_tail &&
-                (xTaskGetTickCount() - hold_since) >= pdMS_TO_TICKS(SPLIT_CMD_HOLD_MS);
-            if (holding_tail && !flush_tail) continue;
-
-            holding_tail = process_buffer(buf, &buf_len, flush_tail);
-            if (holding_tail) hold_since = xTaskGetTickCount();
+        } else {
+            frontend_on_idle(&bt, false);
         }
     }
 }
@@ -805,6 +837,7 @@ void app_main(void) {
     settings_init();
     nvs_model_init();
     job_log_init();
+    s_process_mutex = xSemaphoreCreateMutex();
     ota_schedule_confirm();
 
     // Load and show settings (includes bridge mode + model for generic support)
@@ -882,6 +915,11 @@ void app_main(void) {
 
         // Start BT receive task
         xTaskCreatePinnedToCore(bt_receive_task, "bt_rx", 4096, NULL, 3, NULL, 1);
+
+        // Phase 2: WiFi Star printer emulation on port 9100 (opt-in)
+        if (settings.tcp_server_enabled) {
+            tcp_server_start();
+        }
 
         ESP_LOGI(TAG, "============================================");
         ESP_LOGI(TAG, "  READY - Pair from Android (NoInputNoOutput)");
