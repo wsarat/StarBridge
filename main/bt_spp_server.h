@@ -44,4 +44,10 @@ const uint8_t *bt_spp_get_client_mac(void);
 // Changes every time a new client connects (0 = no connection yet).
 uint32_t bt_spp_connection_id(void);
 
+// SPP server is up and listening for clients.
+bool bt_spp_is_ready(void);
+
+// Data was received from or sent to the client within the last timeout_ms.
+bool bt_spp_is_active(uint32_t timeout_ms);
+
 #endif // BT_SPP_SERVER_H

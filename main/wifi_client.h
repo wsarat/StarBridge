@@ -17,6 +17,8 @@
 void wifi_init_sta(void);
 void wifi_init_ap(void);
 bool wifi_is_setup_mode(void);
+bool wifi_is_connected(void);    // STA has an IP
+bool wifi_is_connecting(void);   // STA still trying (first WIFI_MAX_RETRY attempts)
 esp_netif_t *wifi_get_sta_netif(void);
 
 /* ── Network printer: on-demand connect, query, and close ───────────── */
@@ -26,8 +28,9 @@ esp_netif_t *wifi_get_sta_netif(void);
 void network_printer_lock(void);
 void network_printer_unlock(void);
 
-// Find the printer by its saved MAC and update the cached IP.  Slow
-// (subnet scan); background tasks only.  Returns 0 if found.
+// Find the printer by its saved MAC and update the cached IP; with no MAC
+// saved, adopt the only printer found on the subnet.  Slow (subnet scan);
+// background tasks only.  Returns 0 if found.
 int  network_printer_rediscover(void);
 
 // Connect to target printer on LAN (port 9100). Cached IP used first,

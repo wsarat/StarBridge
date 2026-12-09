@@ -1,14 +1,28 @@
+/* led_status.c — status LED (single WS2812 / SK6812, e.g. M5Stack ATOM Lite)
+ *
+ * Driven with the ESP-IDF RMT TX driver and a bytes encoder: one 24-bit
+ * GRB frame per update.  A background task picks a blink pattern from the
+ * bridge state every 100 ms.
+ *
+ * Patterns (highest priority first):
+ *   Setup (AP) mode     red blink = no client, solid red = client connected
+ *   Error               3 red blinks for 2 s after a failed print
+ *   BT data flowing     green/blue alternating
+ *   BT client connected solid blue
+ *   Otherwise (no BT client), alternating every 2.5 s with "BT waiting"
+ *   (3 blue blinks) once the SPP server is up:
+ *     printer reachable     solid green
+ *     WiFi up, no printer   1 green blink
+ *     WiFi connecting       2 green blinks
+ *     WiFi failed           3 green blinks
+ */
+
 #include "led_status.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
-#include "hal/rmt_hal.h"
-#include "hal/rmt_ll.h"
-#include "soc/rmt_struct.h"
-#include "soc/gpio_sig_map.h"
-#include "esp32/rom/gpio.h"
-#include "esp_private/periph_ctrl.h"
+#include "driver/rmt_tx.h"
 #include "wifi_client.h"
 #include "bt_spp_server.h"
 
@@ -18,68 +32,76 @@ static const char *TAG = "led";
 #define CONFIG_LED_GPIO 27
 #endif
 
-#define TICK_MS 100
-#define RMT_CH 0
-#define MEM_WORDS 64
+#define TICK_MS              100
 #define BT_ACTIVE_TIMEOUT_MS 300
+#define ERROR_SHOW_MS        2000
 
+/* RMT at 10 MHz → 0.1 µs per tick.  WS2812/SK6812 bit timing:
+ *   0 bit: 0.3 µs high, 0.9 µs low
+ *   1 bit: 0.6 µs high, 0.6 µs low
+ * The >80 µs low reset gap comes for free between 100 ms updates. */
+#define RMT_RES_HZ (10 * 1000 * 1000)
 #define T0H 3
 #define T0L 9
 #define T1H 6
 #define T1L 6
 
-extern uint32_t RMTMEM[];
+static rmt_channel_handle_t s_chan = NULL;
+static rmt_encoder_handle_t s_encoder = NULL;
 
-static TickType_t error_until_tick = 0;
+static volatile TickType_t s_error_until = 0;
+static volatile bool s_error_set = false;
 
 void led_status_set_error(void) {
-    error_until_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+    s_error_until = xTaskGetTickCount() + pdMS_TO_TICKS(ERROR_SHOW_MS);
+    s_error_set = true;
 }
 
-static void rmt_send_grb(uint8_t r, uint8_t g, uint8_t b) {
-    while (RMT.conf_ch[RMT_CH].conf1.tx_start) { }
-
-    uint8_t grb[] = { g, r, 0, b };
-    uint32_t *mem = &RMTMEM[RMT_CH * MEM_WORDS];
-
-    for (int i = 0; i < MEM_WORDS; i++) mem[i] = 0;
-
-    for (int i = 0; i < 32; i++) {
-        int byte_idx = i / 8;
-        int bit = (grb[byte_idx] >> (7 - i % 8)) & 1;
-        mem[i] = (bit ? ((T1H << 0) | (1 << 15) | (T1L << 16) | (0 << 31))
-                      : ((T0H << 0) | (1 << 15) | (T0L << 16) | (0 << 31)));
-    }
-
-    rmt_ll_tx_reset_pointer(&RMT, RMT_CH);
-    rmt_ll_tx_start(&RMT, RMT_CH);
+static bool error_active(void) {
+    if (!s_error_set) return false;
+    // Signed difference so tick-counter wraparound is handled.
+    if ((int32_t)(s_error_until - xTaskGetTickCount()) > 0) return true;
+    s_error_set = false;
+    return false;
 }
 
-static void rmt_init(int gpio) {
-    PERIPH_RCC_ATOMIC() {
-        rmt_ll_enable_bus_clock(0, true);
-        rmt_ll_reset_register(0);
+static void led_send_rgb(uint8_t r, uint8_t g, uint8_t b) {
+    if (!s_chan) return;
+    uint8_t grb[3] = { g, r, b };   // WS2812/SK6812 wire order
+    rmt_transmit_config_t cfg = { .loop_count = 0 };
+    if (rmt_transmit(s_chan, s_encoder, grb, sizeof(grb), &cfg) == ESP_OK) {
+        rmt_tx_wait_all_done(s_chan, 10);
     }
+}
 
-    rmt_hal_context_t hal = { .regs = &RMT };
-    rmt_hal_init(&hal);
+static esp_err_t led_rmt_init(int gpio) {
+    rmt_tx_channel_config_t chan_cfg = {
+        .gpio_num = gpio,
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = RMT_RES_HZ,
+        .mem_block_symbols = 64,
+        .trans_queue_depth = 2,
+    };
+    esp_err_t err = rmt_new_tx_channel(&chan_cfg, &s_chan);
+    if (err != ESP_OK) return err;
 
-    rmt_ll_set_group_clock_src(&RMT, RMT_CH, RMT_CLK_SRC_APB, 8, 0, 0);
-    rmt_ll_tx_reset_channels_clock_div(&RMT, 1 << RMT_CH);
-    rmt_ll_tx_set_channel_clock_div(&RMT, RMT_CH, 8);
-    rmt_ll_tx_set_mem_blocks(&RMT, RMT_CH, 1);
-    rmt_ll_tx_reset_pointer(&RMT, RMT_CH);
-    rmt_ll_tx_enable_loop(&RMT, RMT_CH, false);
-    rmt_ll_tx_fix_idle_level(&RMT, RMT_CH, 0, true);
+    rmt_bytes_encoder_config_t enc_cfg = {
+        .bit0 = { .level0 = 1, .duration0 = T0H, .level1 = 0, .duration1 = T0L },
+        .bit1 = { .level0 = 1, .duration0 = T1H, .level1 = 0, .duration1 = T1L },
+        .flags.msb_first = 1,
+    };
+    err = rmt_new_bytes_encoder(&enc_cfg, &s_encoder);
+    if (err != ESP_OK) return err;
 
-    rom_gpio_pad_select_gpio(gpio);
-    rom_gpio_matrix_out(gpio, RMT_SIG_OUT0_IDX, 0, 0);
+    return rmt_enable(s_chan);
 }
 
 typedef struct {
     uint8_t r, g, b;
-    uint8_t ticks;
+    uint8_t ticks;   // duration in TICK_MS units
 } step_t;
+
+#define PATTERN(p) (p), (int)(sizeof(p) / sizeof((p)[0]))
 
 static const step_t pattern_green_3x[] = {
     {0,255,0, 3},{0,0,0, 3},
@@ -122,86 +144,69 @@ static const step_t pattern_ap_noclient[] = {
 
 static const step_t solid_red[] = {{255,0,0, 10}};
 
-static const step_t *cur_pat;
-static int cur_steps, cur_idx, cur_rem;
+static void pick(const step_t **pat, int *steps, const step_t *p, int n) {
+    *pat = p;
+    *steps = n;
+}
 
 static void led_task(void *arg) {
-    vTaskDelay(pdMS_TO_TICKS(50));
+    (void)arg;
+    const step_t *cur_pat = NULL;
+    int cur_steps = 0, cur_idx = -1, cur_rem = 0;
 
-    rmt_send_grb(0,0,0);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    // Alternation between the WiFi/printer pattern and "BT waiting".
+    enum { PHASE_WIFI, PHASE_BT } phase = PHASE_WIFI;
+    TickType_t phase_start = xTaskGetTickCount();
+
+    led_send_rgb(0, 0, 0);
 
     while (1) {
-        const step_t *prev_pat = cur_pat;
-        bool setup = wifi_is_setup_mode();
+        const step_t *pat = NULL;
+        int steps = 0;
 
-        if (setup) {
+        if (wifi_is_setup_mode()) {
             wifi_sta_list_t list;
             bool has_client = (esp_wifi_ap_get_sta_list(&list) == ESP_OK && list.num > 0);
-            if (has_client) {
-                cur_pat = solid_red;
-                cur_steps = 1;
-            } else {
-                cur_pat = pattern_ap_noclient;
-                cur_steps = sizeof(pattern_ap_noclient) / sizeof(pattern_ap_noclient[0]);
-            }
+            if (has_client) pick(&pat, &steps, PATTERN(solid_red));
+            else            pick(&pat, &steps, PATTERN(pattern_ap_noclient));
         } else {
-            bool in_error = (xTaskGetTickCount() < error_until_tick);
-            bool wifi_ok = wifi_is_connected();
-            bool wifi_connecting = wifi_is_connecting();
             bool bt_ok = bt_spp_is_connected();
-            // On-demand TCP: the printer socket is only open during a print
-            // job, so "is_connected" would almost always be false here.  Use
-            // the 5-second availability probe result instead.
-            bool printer_ok = network_printer_available_flag();
-            bool bt_active = bt_spp_is_active(BT_ACTIVE_TIMEOUT_MS);
-            bool bt_ready = bt_spp_is_ready();
 
-            if (in_error) {
-                cur_pat = pattern_error;
-                cur_steps = sizeof(pattern_error) / sizeof(pattern_error[0]);
-            } else if (bt_ok && bt_active) {
-                cur_pat = pattern_bt_active;
-                cur_steps = sizeof(pattern_bt_active) / sizeof(pattern_bt_active[0]);
+            if (error_active()) {
+                pick(&pat, &steps, PATTERN(pattern_error));
+            } else if (bt_ok && bt_spp_is_active(BT_ACTIVE_TIMEOUT_MS)) {
+                pick(&pat, &steps, PATTERN(pattern_bt_active));
             } else if (bt_ok) {
-                cur_pat = solid_blue;
-                cur_steps = 1;
+                pick(&pat, &steps, PATTERN(solid_blue));
             } else {
-                static enum { PHASE_WIFI, PHASE_BT } phase = PHASE_WIFI;
-                static uint32_t phase_start = 0;
-                uint32_t now = xTaskGetTickCount();
+                bool bt_ready = bt_spp_is_ready();
+                TickType_t now = xTaskGetTickCount();
                 if (bt_ready && (now - phase_start) >= pdMS_TO_TICKS(2500)) {
                     phase_start = now;
                     phase = (phase == PHASE_WIFI) ? PHASE_BT : PHASE_WIFI;
                 }
-                bool bt_phase = (phase == PHASE_BT) && bt_ready;
 
-                if (bt_phase) {
-                    cur_pat = pattern_bt_waiting;
-                    cur_steps = sizeof(pattern_bt_waiting) / sizeof(pattern_bt_waiting[0]);
-                } else if (printer_ok) {
-                    cur_pat = solid_green;
-                    cur_steps = 1;
-                } else if (wifi_ok) {
-                    cur_pat = pattern_green_1x;
-                    cur_steps = sizeof(pattern_green_1x) / sizeof(pattern_green_1x[0]);
-                } else if (wifi_connecting) {
-                    cur_pat = pattern_green_2x;
-                    cur_steps = sizeof(pattern_green_2x) / sizeof(pattern_green_2x[0]);
-                } else if (bt_ready) {
-                    cur_pat = pattern_bt_waiting;
-                    cur_steps = sizeof(pattern_bt_waiting) / sizeof(pattern_bt_waiting[0]);
+                if (bt_ready && phase == PHASE_BT) {
+                    pick(&pat, &steps, PATTERN(pattern_bt_waiting));
+                } else if (network_printer_available_flag()) {
+                    // The printer socket is only open during a job, so use
+                    // the 5-second availability probe result.
+                    pick(&pat, &steps, PATTERN(solid_green));
+                } else if (wifi_is_connected()) {
+                    pick(&pat, &steps, PATTERN(pattern_green_1x));
+                } else if (wifi_is_connecting()) {
+                    pick(&pat, &steps, PATTERN(pattern_green_2x));
                 } else {
-                    cur_pat = pattern_green_3x;
-                    cur_steps = sizeof(pattern_green_3x) / sizeof(pattern_green_3x[0]);
+                    pick(&pat, &steps, PATTERN(pattern_green_3x));
                 }
             }
         }
 
-        if (cur_pat != prev_pat) {
-            cur_rem = 0;
+        if (pat != cur_pat) {
+            cur_pat = pat;
+            cur_steps = steps;
             cur_idx = -1;
-            prev_pat = cur_pat;
+            cur_rem = 0;
         }
 
         if (cur_rem <= 0) {
@@ -209,16 +214,18 @@ static void led_task(void *arg) {
             cur_rem = cur_pat[cur_idx].ticks;
         }
 
-        rmt_send_grb(cur_pat[cur_idx].r, cur_pat[cur_idx].g, cur_pat[cur_idx].b);
+        led_send_rgb(cur_pat[cur_idx].r, cur_pat[cur_idx].g, cur_pat[cur_idx].b);
         cur_rem--;
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));
     }
 }
 
 void led_status_init(void) {
-    rmt_init(CONFIG_LED_GPIO);
-    rmt_send_grb(0, 0, 0);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    xTaskCreatePinnedToCore(led_task, "led", 2048, NULL, 1, NULL, 0);
+    esp_err_t err = led_rmt_init(CONFIG_LED_GPIO);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "LED init on GPIO %d failed: %s", CONFIG_LED_GPIO, esp_err_to_name(err));
+        return;
+    }
+    xTaskCreatePinnedToCore(led_task, "led", 3072, NULL, 1, NULL, 0);
     ESP_LOGI(TAG, "LED status on GPIO %d", CONFIG_LED_GPIO);
 }

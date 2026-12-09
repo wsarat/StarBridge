@@ -9,7 +9,7 @@
 #define SETTINGS_MAC_STR_LEN   18
 #define SETTINGS_PRINTER_IP_MAX  40
 #define SETTINGS_DEFAULT_PORT    9100
-#define SETTINGS_DEFAULT_IP      "192.168.7.232"
+#define SETTINGS_DEFAULT_IP      ""   // none: set via web UI or found by scan
 
 /* ─── Bridge mode (generic printer support) ───────────────────── */
 #define SETTINGS_BRIDGE_MODE_STARMICRONICS   0  // Star TSP143 passthrough (default)

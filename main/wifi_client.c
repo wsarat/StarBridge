@@ -39,7 +39,14 @@ static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
+// Failed attempts before the LED shows "WiFi failed" (the driver keeps
+// retrying regardless).  CONFIG_ESP_WIFI_MAX_RETRY is not an ESP-IDF option,
+// only an example-project one, so fall back to a fixed value.
+#ifdef CONFIG_ESP_WIFI_MAX_RETRY
 #define WIFI_MAX_RETRY CONFIG_ESP_WIFI_MAX_RETRY
+#else
+#define WIFI_MAX_RETRY 5
+#endif
 
 static int printer_sock = -1;
 
@@ -59,6 +66,9 @@ void network_printer_unlock(void) {
 static esp_netif_t *s_sta_netif = NULL;
 static bool s_setup_mode = false;
 static bool s_common_inited = false;
+static bool s_sta_started = false;
+// Consecutive failed connection attempts since the last successful one.
+static volatile int s_retry_count = 0;
 
 /* Forward declarations for session idle-tracking (defined further down). */
 void network_printer_touch(void);
@@ -72,11 +82,25 @@ bool wifi_is_setup_mode(void) {
     return s_setup_mode;
 }
 
+bool wifi_is_connected(void) {
+    return s_wifi_event_group &&
+           (xEventGroupGetBits(s_wifi_event_group) & WIFI_CONNECTED_BIT);
+}
+
+// Still in the first round of attempts.  After WIFI_MAX_RETRY failures in a
+// row this reports false (shown as "WiFi failed"), although the driver keeps
+// reconnecting in the background.
+bool wifi_is_connecting(void) {
+    return s_sta_started && !wifi_is_connected() && s_retry_count < WIFI_MAX_RETRY;
+}
+
 static void event_handler(void* arg, esp_event_base_t event_base,
                           int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        s_sta_started = true;
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_retry_count < 1000) s_retry_count++;
         ESP_LOGI(TAG, "STA disconnected, auto-reconnecting...");
         esp_wifi_connect();
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
@@ -84,6 +108,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        s_retry_count = 0;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     }
 }
@@ -761,7 +786,35 @@ bool network_printer_is_available(void) {
 int network_printer_rediscover(void) {
     settings_t s;
     settings_load(&s);
-    if (!(s.printer_mac[0] || s.printer_mac[1] || s.printer_mac[2])) return -1;
+
+    if (!(s.printer_mac[0] || s.printer_mac[1] || s.printer_mac[2])) {
+        // No printer chosen yet: scan the subnet (Star OUI only in Star
+        // mode, any port-9100 device in generic mode).  Adopt it only if
+        // exactly one is found, so we never guess between several devices.
+        uint32_t base = 0, netmask = 0;
+        esp_netif_ip_info_t ip_info;
+        if (s_sta_netif && esp_netif_get_ip_info(s_sta_netif, &ip_info) == ESP_OK &&
+            ip_info.ip.addr != 0) {
+            base = ip_info.ip.addr;
+            netmask = ip_info.netmask.addr;
+        }
+        if (base == 0) return -1;
+
+        char found[2][16];
+        uint8_t found_macs[2][PRINTER_MAC_LEN];
+        int n = network_printer_scan(base, netmask, found, found_macs, 2);
+        if (n != 1) {
+            if (n > 1) ESP_LOGW(TAG, "Several printers found - pick one in the web UI");
+            return -1;
+        }
+        ESP_LOGI(TAG, "Auto-selected printer %s", found[0]);
+        strncpy(s.printer_ip, found[0], sizeof(s.printer_ip) - 1);
+        s.printer_ip[sizeof(s.printer_ip) - 1] = 0;
+        memcpy(s.printer_mac, found_macs[0], PRINTER_MAC_LEN);
+        settings_mac_to_str(s.printer_mac, s.printer_mac_str, sizeof(s.printer_mac_str));
+        settings_save(&s);
+        return 0;
+    }
 
     char found_ip[16] = {0};
     if (network_printer_find_by_mac(s.printer_mac, found_ip, sizeof(found_ip)) != 0) {

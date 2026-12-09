@@ -55,6 +55,10 @@ Add the ability to run a TCP server on port 9100 so the ESP32 itself acts as a S
 ## Hardware
 
 - **ESP32-DevKitC** or similar ESP32 board
+- **Status LED G27** (optional) — a single WS2812 / SK6812 RGB LED (built in on the M5Stack ATOM Lite). GPIO configurable in menuconfig (`LED_GPIO`).
+  - Solid green: printer reachable · 1 / 2 / 3 green blinks: WiFi up but no printer / WiFi connecting / WiFi failed
+  - 3 blue blinks: waiting for a Bluetooth client · solid blue: client connected · green/blue flicker: data flowing
+  - 3 red blinks: a print failed (printer offline) · red blink / solid red: setup AP mode without / with a client
 - **Button G39** (optional) — connect a momentary push button between GPIO 39 and GND to force AP setup mode at boot. Input-only GPIOs 34-39 need an external pull-up resistor (e.g. 10kΩ to 3.3V) if used.
 
 ## Build & Flash

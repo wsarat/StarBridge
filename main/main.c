@@ -11,6 +11,7 @@
 #include "nvs_settings.h"
 #include "http_server.h"
 #include "star_translate.h"
+#include "led_status.h"
 #include "esp_netif.h"
 #include "driver/gpio.h"
 
@@ -278,6 +279,7 @@ static void report_offline_once(void) {
     if (!s_offline_reported_this_pass) {
         s_offline_reported_this_pass = true;
         send_printer_offline_asb();
+        led_status_set_error();   // red blinks: a print didn't go through
     }
 }
 
@@ -600,7 +602,7 @@ static void status_check_task(void *arg) {
             // print time in the BT task.
             if (!avail && since_rediscover >= REDISCOVER_INTERVAL_S) {
                 since_rediscover = 0;
-                ESP_LOGI(TAG, "Printer not answering - rediscovering by MAC");
+                ESP_LOGI(TAG, "Printer not answering - rediscovering");
                 if (network_printer_rediscover() == 0) {
                     avail = network_printer_is_available();
                 }
@@ -764,6 +766,10 @@ void app_main(void) {
              settings.printer_port,
              settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC ? "GENERIC" : "STAR",
              settings.paper_present ? "ON" : "OFF", (unsigned int)settings.query_interval_ms);
+
+    // Status LED: its task only reads state, so start it before WiFi/BT
+    // come up so boot progress is visible.
+    led_status_init();
 
     // ── Decide mode: AP (setup) vs STA ─────────────────────────────
     gpio_config_t btn_cfg = {

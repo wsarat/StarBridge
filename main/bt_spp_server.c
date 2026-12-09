@@ -26,6 +26,10 @@ static bool client_mac_valid = false;
 // per-connection state (ETB counter, model info) even if it never sees the
 // disconnected state in between.
 static volatile uint32_t s_conn_id = 0;
+// SPP server is listening (for the status LED).
+static volatile bool s_spp_ready = false;
+// Tick of the last data received from / sent to the client.
+static volatile TickType_t s_last_data_tick = 0;
 
 uint32_t bt_spp_connection_id(void) {
     return s_conn_id;
@@ -116,6 +120,7 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
 
     case ESP_SPP_START_EVT:
         ESP_LOGI(TAG, "SPP server started");
+        s_spp_ready = true;
         // bta_av registration can overwrite CoD again — restore + re-announce
         set_printer_cod();
         esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
@@ -143,6 +148,7 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
         break;
 
     case ESP_SPP_DATA_IND_EVT: {
+        s_last_data_tick = xTaskGetTickCount();
         if (param->data_ind.len > 0 && param->data_ind.data) {
             uint8_t *buf = malloc(param->data_ind.len);
             if (buf) {
@@ -293,8 +299,18 @@ int bt_spp_send(const uint8_t *data, uint16_t len) {
         return -1;
     }
 
+    s_last_data_tick = xTaskGetTickCount();
     ESP_LOGI(TAG, "Sent %d bytes", len);
     return len;
+}
+
+bool bt_spp_is_ready(void) {
+    return s_spp_ready;
+}
+
+bool bt_spp_is_active(uint32_t timeout_ms) {
+    if (!spp_connected || s_last_data_tick == 0) return false;
+    return (xTaskGetTickCount() - s_last_data_tick) < pdMS_TO_TICKS(timeout_ms);
 }
 
 bool bt_spp_is_connected(void) {
