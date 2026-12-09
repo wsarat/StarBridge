@@ -26,6 +26,7 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "mbedtls/base64.h"
+#include "esp_ota_ops.h"
 
 static const char *TAG = "httpd";
 
@@ -447,6 +448,14 @@ static esp_err_t api_status_get_handler(httpd_req_t *req) {
         wifi_is_setup_mode() ? "true" : "false",
         settings_admin_is_set() ? "true" : "false");
 
+    // Firmware slots
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    if (run) esp_ota_get_state_partition(run, &ota_state);
+    OUT("\"ota\":{\"supported\":%s,\"running\":\"%s\",\"pending_verify\":%s},",
+        esp_ota_get_next_update_partition(NULL) ? "true" : "false",
+        run ? run->label : "?", ota_state == ESP_OTA_IMG_PENDING_VERIFY ? "true" : "false");
+
     // WiFi
     char ip[16] = "";
     esp_netif_t *netif = wifi_get_sta_netif();
@@ -564,6 +573,69 @@ static esp_err_t api_password_post_handler(httpd_req_t *req) {
     const char *resp = "{\"status\":\"ok\"}\n";
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, strlen(resp));
+    return ESP_OK;
+}
+
+// Firmware update: the body is the raw .bin (build/star_tsp_bridge.bin).
+// Written to the inactive OTA slot; the new firmware boots after a restart
+// and must confirm itself (ota_confirm in main.c) or the bootloader rolls
+// back to the current one on the next reset.
+static esp_err_t api_ota_post_handler(httpd_req_t *req) {
+    REQUIRE_AUTH(req);
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part) return json_error(req, "no OTA partition - flash the OTA partition table over USB once");
+    int total = req->content_len;
+    if (total <= 0) return json_error(req, "empty upload");
+    if ((size_t)total > part->size) return json_error(req, "firmware too large for the OTA slot");
+
+    esp_ota_handle_t h;
+    esp_err_t err = esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h);
+    if (err != ESP_OK) return json_error(req, "could not start update");
+    ESP_LOGI(TAG, "OTA: receiving %d bytes into %s", total, part->label);
+
+    static uint8_t chunk[4096];   // httpd handlers run one at a time
+    int got = 0, timeouts = 0;
+    bool first = true;
+    while (got < total) {
+        int want = total - got;
+        if (want > (int)sizeof(chunk)) want = sizeof(chunk);
+        int r = httpd_req_recv(req, (char *)chunk, want);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
+        if (r <= 0) {
+            esp_ota_abort(h);
+            return json_error(req, "upload interrupted");
+        }
+        timeouts = 0;
+        if (first) {
+            first = false;
+            if (chunk[0] != 0xE9) {   // ESP image magic byte
+                esp_ota_abort(h);
+                return json_error(req, "not an ESP32 firmware image (.bin)");
+            }
+        }
+        if (esp_ota_write(h, chunk, r) != ESP_OK) {
+            esp_ota_abort(h);
+            return json_error(req, "flash write failed");
+        }
+        got += r;
+    }
+
+    err = esp_ota_end(h);   // verifies the image (header, chip, checksum)
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA: image invalid: %s", esp_err_to_name(err));
+        return json_error(req, err == ESP_ERR_OTA_VALIDATE_FAILED
+                               ? "firmware image failed verification" : "could not finish update");
+    }
+    if (esp_ota_set_boot_partition(part) != ESP_OK) {
+        return json_error(req, "could not select the new firmware");
+    }
+
+    ESP_LOGW(TAG, "OTA: update written to %s - rebooting", part->label);
+    const char *resp = "{\"status\":\"ok\",\"reboot\":true}\n";
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, strlen(resp));
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
     return ESP_OK;
 }
 
@@ -733,6 +805,18 @@ static const char s_index_html[] =
 "</div>"
 
 "<div class='card'>"
+"<h2>Firmware</h2>"
+"<p class='muted' id='fwInfo' style='margin-bottom:10px'></p>"
+"<input type='file' id='fwFile' accept='.bin' style='margin-bottom:12px'>"
+"<div class='btn-group'>"
+"<button class='btn btn-primary' id='fwBtn' onclick='uploadFw()'>Upload and install</button>"
+"</div>"
+"<div id='fwStatus' class='status'></div>"
+"<p class='restart-note'>Use build/star_tsp_bridge.bin. The bridge restarts into the new firmware; "
+"if it fails to start properly it goes back to the current one automatically.</p>"
+"</div>"
+
+"<div class='card'>"
 "<h2>Security</h2>"
 "<p class='muted' id='pwState' style='margin-bottom:10px'></p>"
 "<label for='newpw'>New admin password <span style='font-weight:400;color:#888'>(8-63 characters)</span></label>"
@@ -877,6 +961,10 @@ static const char s_index_html[] =
 "if(!d.password_set&&!d.setup_mode)rows.push(['Security',dot('warn')+'no admin password \u2014 anyone on this network can change settings']);"
 "document.getElementById('pwState').textContent=d.password_set?'An admin password is set. The browser asks for it when you open this page (any user name).':'No admin password is set.';"
 "document.getElementById('rmPw').style.display=d.password_set?'':'none';"
+"document.getElementById('fwInfo').textContent=d.ota.supported?"
+"'Running '+d.firmware+' from slot '+d.ota.running+(d.ota.pending_verify?' (new, confirming...)':''):"
+"'Updates over WiFi need the OTA partition table: flash once over USB with idf.py flash.';"
+"document.getElementById('fwBtn').disabled=!d.ota.supported;"
 "document.getElementById('status').innerHTML=rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('');"
 "}"
 
@@ -895,6 +983,22 @@ static const char s_index_html[] =
 "}"
 "document.getElementById('jobFoot').innerHTML=d.total_jobs+' jobs, '+d.polls+' status polls since start'+"
 "(d.capture_bytes?' \u00b7 <a href=\"/api/capture\">download raw data of last job</a> ('+(d.capture_bytes/1024).toFixed(1)+' KB)':'');"
+"}"
+
+"function uploadFw(){"
+"const f=document.getElementById('fwFile').files[0],st=document.getElementById('fwStatus'),btn=document.getElementById('fwBtn');"
+"const show=(c,t)=>{st.className='status '+c;st.textContent=t;st.style.display=''};"
+"if(!f)return show('err','Choose a .bin file first.');"
+"if(!confirm('Install '+f.name+' ('+Math.round(f.size/1024)+' KB)? The bridge will restart.'))return;"
+"btn.disabled=true;"
+"const x=new XMLHttpRequest();"
+"x.open('POST','/api/ota');"
+"x.upload.onprogress=e=>{if(e.lengthComputable)show('info','Uploading... '+Math.round(e.loaded*100/e.total)+'%')};"
+"x.onload=()=>{let d={};try{d=JSON.parse(x.responseText)}catch(e){}"
+"if(d.status==='ok'){show('ok','Installed. Restarting - this page reloads in 20 s.');setTimeout(()=>location.reload(),20000)}"
+"else{btn.disabled=false;show('err','Update failed: '+(d.error||('HTTP '+x.status)))}};"
+"x.onerror=()=>{btn.disabled=false;show('err','Upload failed (connection lost).')};"
+"show('info','Uploading... 0%');x.send(f);"
 "}"
 
 "async function setPassword(remove){"
@@ -977,6 +1081,9 @@ static const httpd_uri_t uri_capture = {
     .uri = "/api/capture", .method = HTTP_GET, .handler = api_capture_get_handler,
 };
 
+static const httpd_uri_t uri_ota = {
+    .uri = "/api/ota", .method = HTTP_POST, .handler = api_ota_post_handler,
+};
 static const httpd_uri_t uri_password = {
     .uri = "/api/password", .method = HTTP_POST, .handler = api_password_post_handler,
 };
@@ -1015,6 +1122,7 @@ void http_server_start(void) {
     httpd_register_uri_handler(s_server, &uri_jobs);
     httpd_register_uri_handler(s_server, &uri_capture);
     httpd_register_uri_handler(s_server, &uri_password);
+    httpd_register_uri_handler(s_server, &uri_ota);
 
     ESP_LOGI(TAG, "HTTP server started on port 80");
 }

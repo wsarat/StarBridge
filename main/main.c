@@ -15,6 +15,8 @@
 #include "job_log.h"
 #include "client_io.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
+#include "esp_ota_ops.h"
 #include "driver/gpio.h"
 
 // Kconfig defaults if not set
@@ -757,6 +759,35 @@ static void bt_receive_task(void *arg) {
     }
 }
 
+/* ── OTA confirmation ────────────────────────────────────────────── *
+ * After a firmware update the new image boots in "pending verify" state.
+ * If it runs for OTA_CONFIRM_DELAY_S without crashing it marks itself valid;
+ * if it resets before that, the bootloader rolls back to the previous image.
+ */
+#define OTA_CONFIRM_DELAY_S 60
+
+static void ota_confirm(void *arg) {
+    (void)arg;
+    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+        ESP_LOGI(TAG, "New firmware confirmed - rollback cancelled");
+    }
+}
+
+static void ota_schedule_confirm(void) {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (!run || esp_ota_get_state_partition(run, &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        return;
+    }
+    ESP_LOGW(TAG, "Running new firmware - confirming in %d s", OTA_CONFIRM_DELAY_S);
+    const esp_timer_create_args_t args = { .callback = ota_confirm, .name = "ota_ok" };
+    esp_timer_handle_t t;
+    if (esp_timer_create(&args, &t) == ESP_OK) {
+        esp_timer_start_once(t, (uint64_t)OTA_CONFIRM_DELAY_S * 1000000);
+    }
+}
+
 void app_main(void) {
     ESP_LOGI(TAG, "============================================");
     ESP_LOGI(TAG, "  Star TSP100IV BT-to-WiFi Bridge (ESP32)");
@@ -774,6 +805,7 @@ void app_main(void) {
     settings_init();
     nvs_model_init();
     job_log_init();
+    ota_schedule_confirm();
 
     // Load and show settings (includes bridge mode + model for generic support)
     settings_t settings;

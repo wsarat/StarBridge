@@ -4,5 +4,5 @@ idf_component_register(
          "job_log.c"
     INCLUDE_DIRS "."
     REQUIRES bt esp_wifi esp_netif nvs_flash efuse esp_http_server esp_driver_rmt
-             esp_driver_gpio esp_timer esp_app_format mbedtls
+             esp_driver_gpio esp_timer esp_app_format mbedtls app_update esp_partition
 )

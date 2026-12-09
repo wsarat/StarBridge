@@ -32,3 +32,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 # Flash size
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# OTA: boot back into the previous firmware if a new one doesn't confirm
+# itself (see ota_confirm in main.c)
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

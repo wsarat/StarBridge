@@ -72,6 +72,12 @@ idf.py -p /dev/ttyUSB0 flash monitor
 
 WiFi credentials and printer settings are configured through the web UI — no need to set them in menuconfig.
 
+### Firmware updates over WiFi (OTA)
+
+After the first USB flash of an OTA-capable build, later updates can be installed from the web UI (**Firmware** card): upload `build/star_tsp_bridge.bin`. The new firmware must run for 60 s without resetting to confirm itself; otherwise the bootloader returns to the previous firmware automatically.
+
+**Upgrading from a build without OTA:** the partition table changed (one 2 MB app slot → two 1.94 MB slots), so flash once over USB with `idf.py -p PORT flash`. Saved settings are kept (NVS did not move). If you build with an existing `sdkconfig`, make sure `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` is set (it is in `sdkconfig.defaults`).
+
 ## Web Interface
 
 If WiFi is already configured, open `http://starbridge-xxxx.local/` (mDNS) or `http://<esp32-ip>/` in a browser. `XXXX` is the last 4 hex digits of the board's MAC address; the bridge also registers `StarBridge-XXXX` as its DHCP hostname, and shows its name at the top of the web page.
