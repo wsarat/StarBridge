@@ -6,6 +6,7 @@ ESP32 Bluetooth-to-WiFi bridge that emulates a Star TSP100IV printer over Blueto
 
 - Emulates Star TSP100IV over Bluetooth Classic (SPP)
 - Forwards ESC/POS data to a WiFi printer on port 9100
+- Generic mode: translates Star print data (raster graphics, cuts, status) for ESC/POS printers such as Epson TM-m30III — tested with a DoorDash tablet
 - Supports GrubHub and StarPRINT apps (beginCheckedBlock / endCheckedBlock)
 - Web UI for configuration (http://&lt;esp32-ip&gt;)
 - Printer auto-discovery via network scan (ARP + raw TCP connect on port 9100)
@@ -39,7 +40,17 @@ Related requirements for Android to recognize it as a Star printer:
 Make the bridge work with any common WiFi receipt printer (e.g. Chinese thermal printers on port 9100):
 - Translate Star-specific ESC/POS commands to generic ESC/POS
 - Map Star status polling (ASB) to commands understood by common printers
-- Support for printers like: XPRINTER, Koolertron, MUNBYN, Star TSP143 (already works), etc.
+- Support for printers like: XPRINTER, Koolertron, MUNBYN, Epson TM-T30III / TM-T20 / TM-T88, Star TSP143 (already works), etc.
+
+Star print data is translated in generic mode: Star raster graphics (`ESC * r A` … `b n1 n2` lines … `ESC * r B`, as sent to raster-only TSP100 printers) and StarPRNT `ESC GS S` images become ESC/POS `GS v 0` images (clipped to 576 dots / 80 mm); Star cuts (`ESC d n`, `ESC FF EOT`, end of raster job) become `GS V` feed-and-cut. Status queries use `DLE EOT 1`.
+
+In generic mode the bridge keeps one connection to the printer open while the tablet polls status (about once a second) and closes it 3 s after polling stops. Epson TM printers take one to several seconds to accept each new connection, so querying over a fresh connection per poll timed out and the tablet showed the printer as offline. If a reply is late, the last real status is repeated for up to 10 s instead of reporting offline.
+
+**Epson (e.g. TM-m30III) setup:**
+1. In the web UI choose **Generic ESC/POS printer** under Printer Type, then set the printer IP (or scan) under Settings.
+2. Pair the tablet with the bridge's `TSP100IV-XXXXX` Bluetooth name and select it in the DoorDash app.
+
+**Receipt prints upside down?** DoorDash sends the receipt upright and the bridge keeps the line order. A TM-m30III can be set to print upside down (for upright or wall installation). Turn that off in the printer's Web Config (`https://<printer-ip>` → Print Settings; the admin password is on the label under the printer) or with Epson's TM Utility app. Print a self-test (hold Feed while switching on) to confirm.
 
 ### Phase 2 — Native Star TSP Emulation (port 9100) — in progress
 The bridge can also act as a Star WiFi printer: enable **Also act as a WiFi Star printer** in the web UI (Printer Type card; restarts the bridge). Apps that print to a Star printer over raw TCP port 9100 can then use the bridge's IP address. Data goes through the same parser as Bluetooth (status queries answered, print data forwarded in Star or generic mode), one client at a time.
@@ -57,6 +68,10 @@ Still to do (needs captures from a real Star LAN printer / app):
 - Firmware OTA updates
 - Print job logging / debugging
 - Live status, test print, admin password, mDNS name
+
+### Bluetooth Classic only (RAM)
+
+The bridge uses only Bluetooth Classic (SPP). With the controller in dual mode (`BTDM`, BLE enabled) the free heap with WiFi, Bluetooth and the web server running fell to a few hundred bytes. Print data from the tablet was then lost, and the web UI failed with "out of memory". `sdkconfig.defaults` selects `CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY` with `CONFIG_BT_BLE_ENABLED=n`, and `bt_spp_server.c` releases the BLE controller memory before init. Free heap is now about 30 KB. If you build with an existing `sdkconfig`, delete it so these defaults apply.
 
 ## Hardware
 
@@ -76,6 +91,8 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
+Requires ESP-IDF 6.x (built with v6.1). On Windows, run `C:\esp\v6.1\esp-idf\export.ps1` in PowerShell first and use the COM port, e.g. `idf.py -p COM7 flash`. The M5Stack ATOM Lite's USB-serial chip fails at the default 460800 baud ("No more data to read from the serial port"): add `-b 115200`.
+
 WiFi credentials and printer settings are configured through the web UI — no need to set them in menuconfig.
 
 ### Firmware updates over WiFi (OTA)
@@ -94,7 +111,7 @@ If no SSID is saved (first boot) or the setup button is held at boot, the ESP32 
 
 - **Status** — printer reachability, last status reported to the tablet (cover open, paper empty, ...), Bluetooth/WiFi state; refreshes every 3 s
 - **Print test page** — sends a short plain-text receipt straight to the printer (no tablet needed). Note: raster-only printers may not print plain text
-- **Recent print jobs** — last 20 jobs with result (printed / not confirmed / printer error / printer offline); download the raw bytes the tablet sent for the last job (first 8 KB) for troubleshooting
+- **Recent print jobs** — last 20 jobs with result (printed / not confirmed / printer error / printer offline); download the raw bytes the tablet sent for the last job (first 8 KB) for troubleshooting. A job ends 2 s after the last print data; the tablet's once-a-second status polls do not start or extend a job (they are counted as polls)
 
 - **Settings** — Configure printer MAC/IP/port and WiFi SSID/password (changing WiFi credentials reboots the bridge to apply them)
 - **Printer Type** — Star passthrough or generic ESC/POS translation; for generic mode, the model name reported to the tablet, paper-present reporting and the status-query rate limit

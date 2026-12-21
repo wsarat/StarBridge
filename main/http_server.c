@@ -791,7 +791,7 @@ static const char s_index_html[] =
 "<label for='mode'>Bridge mode</label>"
 "<select id='mode' onchange='modeChanged()'>"
 "<option value='0'>Star printer (passthrough)</option>"
-"<option value='1'>Generic ESC/POS printer (translate)</option>"
+"<option value='1'>Generic ESC/POS printer: Epson TM, Xprinter... (translate)</option>"
 "</select>"
 "<div id='genericOpts'>"
 "<label for='model'>Model name reported to the tablet</label>"

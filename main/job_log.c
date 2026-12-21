@@ -162,11 +162,27 @@ static void finish_job_locked(void) {
              j->source, j->client, (unsigned)j->fwd_bytes);
 }
 
+// A packet that is only a status poll.  Tablets poll about once a second
+// while idle; such packets must not start or extend a job, or the job never
+// goes idle (and its capture fills with polls).
+static bool is_status_poll(const uint8_t *d, uint16_t len) {
+    static const uint8_t poll_ack[] = { 0x1B, 0x1D, 0x03, 0x04, 0x00, 0x00, 0x1B, 0x06, 0x01 };
+    if (len == sizeof(poll_ack) || len == 6) {
+        return memcmp(d, poll_ack, len) == 0;               // ESC GS ETX s=4 [+ ESC ACK SOH]
+    }
+    return len == 3 && d[0] == 0x10 && d[1] == 0x04;        // DLE EOT n
+}
+
 void job_log_note_rx(const char *source, const char *client,
                      const uint8_t *data, uint16_t len) {
     if (!ready()) return;
     int64_t now = esp_timer_get_time();
     LOCK();
+    if (is_status_poll(data, len)) {
+        if (!s_cur.active) s_polls++;
+        UNLOCK();
+        return;
+    }
     // A different client means a new job even without an idle gap.
     if (s_cur.active && (strncmp(s_cur.job.source, source, sizeof(s_cur.job.source)) != 0 ||
                          strncmp(s_cur.job.client, client ? client : "", sizeof(s_cur.job.client)) != 0)) {

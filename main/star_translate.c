@@ -186,6 +186,12 @@ static bool check_query_rate_limit(void) {
 static uint8_t s_last_asb[STAR_ASB_LEN];
 static bool    s_have_last_asb = false;
 
+// When the printer last answered a status query.  For STATUS_GRACE_MS after
+// that, a query that gets no reply repeats the last status instead of
+// reporting offline.
+#define STATUS_GRACE_MS 10000
+static TickType_t s_last_good_tick = 0;
+
 // Start a 9-byte ASB frame: raw[0]=0x23 encodes the length (9) for the SDK's
 // fragment decoder, raw[1]=0x86 is the reserved byte real printers send.
 static void asb_init(uint8_t *asb) {
@@ -387,56 +393,384 @@ static int query_generic_for_status(uint8_t query_type) {
     // the idle reaper or another task can't close the socket under us.
     network_printer_lock();
 
-    // If a print session is open, query over it (many printers accept only
-    // one TCP client) and leave it open afterwards for the rest of the job.
-    bool session_was_open = network_printer_is_connected();
-    if (session_was_open) {
-        network_printer_drain();  // drop stale bytes so the reply lines up
-    } else if (network_printer_connect() != 0) {
-        network_printer_unlock();
-        // Fix #1: Send offline ASB when connect fails (tablet gets response).
-        ESP_LOGW(TAG, "Printer connect failed for status query");
-        send_offline_asb();
-        return -1;
-    }
-
-    /* Send DLE EOT n=1 to get printer status from generic ESC/POS printer.
-     * Most Chinese printers reply with one status byte in 0xx1xx10b format. */
+    /* Query over one connection that stays open while the tablet keeps
+     * polling (about once a second); the idle reaper closes it a few seconds
+     * after polling stops.  Some printers (Epson TM) take one to several
+     * seconds to accept each NEW connection, so a connect-query-close per
+     * poll falls behind and the replies time out; on an open connection they
+     * answer in tens of milliseconds.  If a reused connection fails (the
+     * printer may have dropped it), reconnect and try once more. */
     uint8_t probe[] = { 0x10, 0x04, 0x01 };  /* DLE EOT n=1 */
-
-    int sent = network_printer_send(probe, sizeof(probe));
-    if (sent < 0) {
-        network_printer_close();
-        network_printer_unlock();
-        send_offline_asb();  // Fix #1: send offline ASB on send failure
-        return -1;
-    }
-
-    /* Read single-byte DLE EOT response.  Most Chinese ESC/POS printers
-     * return exactly one status byte in spec format: 0xx1xx10b. */
     uint8_t resp[16];
-
-    /* network_printer_read() sets a 2-second timeout internally.
-     * Generic printers typically respond within milliseconds or return 0 (timeout). */
-    int n = network_printer_read(resp, sizeof(resp));
-
-    /* Handle the response: synthesize 9-byte Star ASB and send to BT client. */
-    if (n >= 1) {
-        star_translate_handle_dle_eot_response(resp, n);
-    } else {
-        /* No response = printer unreachable or too slow.  Send offline ASB. */
-        ESP_LOGW(TAG, "No response from generic printer for status query");
-        send_offline_asb();  // Fix #1: send offline ASB on timeout
+    int n = 0;
+    for (int attempt = 0; attempt < 2 && n < 1; attempt++) {
+        bool reused = network_printer_is_connected();
+        if (reused) {
+            network_printer_drain();  // drop stale bytes so the reply lines up
+        } else if (network_printer_connect() != 0) {
+            ESP_LOGW(TAG, "Printer connect failed for status query");
+            break;
+        }
+        if (network_printer_send(probe, sizeof(probe)) < 0) {
+            network_printer_close();
+            if (!reused) break;
+            continue;                 // reused connection was dead: reconnect
+        }
+        /* One status byte in 0xx1xx10b format.  Each read waits 200 ms;
+         * the printer is sometimes slower than that. */
+        for (int r = 0; r < 4 && n < 1 && network_printer_is_connected(); r++) {
+            n = network_printer_read(resp, sizeof(resp));
+        }
+        if (n >= 1) break;
+        // Slow but still connected: keep the connection (reconnecting is the
+        // slow part); a late reply is drained before the next query.
+        if (network_printer_is_connected() || !reused) break;
+        // The printer closed a reused connection: reconnect once.
     }
 
-    /* Close the transient session; keep an existing print session open. */
-    if (session_was_open) {
-        network_printer_touch();
+    if (network_printer_is_connected()) {
+        network_printer_touch();      // keep the session for the next poll
+    }
+    if (n >= 1) {
+        s_last_good_tick = xTaskGetTickCount();
+        star_translate_handle_dle_eot_response(resp, n);
+    } else if (s_have_last_asb && s_last_good_tick != 0 &&
+               xTaskGetTickCount() - s_last_good_tick < pdMS_TO_TICKS(STATUS_GRACE_MS)) {
+        /* A slow reply is not an offline printer: repeat the last real
+         * status for a little while rather than flip the tablet to offline. */
+        ESP_LOGW(TAG, "No status reply from printer - repeating last status");
+        uint8_t asb[STAR_ASB_LEN];
+        memcpy(asb, s_last_asb, STAR_ASB_LEN);
+        asb[7] = encode_etb(etb_state);
+        send_asb(asb);
     } else {
-        network_printer_close();
+        ESP_LOGW(TAG, "No response from generic printer for status query");
+        send_offline_asb();
     }
     network_printer_unlock();
+    return n >= 1 ? 0 : -1;
+}
+
+/* ─── Star print data → ESC/POS print data (Epson TM and compatibles) ──
+
+   Raster-only Star printers (TSP100 family) are sent graphics, never text:
+
+     Star Graphic mode:  ESC * r A            enter raster mode
+                         b n1 n2 d1..dk       one raster line, k = n1 + n2*256
+                         ESC * r Y n NUL      feed n dots (n is ASCII digits)
+                         ESC * r <x> n NUL    settings (page length, EOT mode..)
+                         ESC FF EOT           end of document (feed + cut)
+                         ESC * r B            quit raster mode
+     StarPRNT:           ESC GS S m xL xH yL yH n d1..dk   raster image
+     Star line mode cut: ESC d n
+
+   An ESC/POS printer understands none of these, and some collide with ESC/POS
+   commands (Star's ESC d n cuts; ESC/POS feeds n lines).  In generic mode
+   raster lines are collected into bands and sent as GS v 0 images, and cuts
+   become GS V.  Lines wider than an 80 mm printer (72 bytes = 576 dots) are
+   clipped on the right.
+*/
+
+#define ESCPOS_MAX_WIDTH_BYTES 72                    // 576 dots, 80 mm paper
+#define BAND_BYTES   (ESCPOS_MAX_WIDTH_BYTES * 64)   // up to 64 rows per image
+#define RASTER_PARAM_MAX 32                          // longest ESC * r ... NUL
+
+static star_forward_fn s_forward = NULL;
+
+static bool     s_raster;        // between ESC * r A and ESC * r B
+static bool     s_printed;       // image data sent since the last cut
+static uint8_t  s_band[BAND_BYTES];
+static uint16_t s_band_w;        // bytes per row of the band (clipped width)
+static uint16_t s_band_rows;     // complete rows in the band
+static uint16_t s_line_left;     // bytes of the current raster line still to come
+static uint16_t s_line_col;      // bytes of the current raster line received
+static uint32_t s_img_left;      // ESC GS S image bytes still to come
+static uint16_t s_img_w;         // ESC GS S bytes per row (source width)
+static uint16_t s_img_col;       // position within the current ESC GS S row
+
+void star_translate_set_forward(star_forward_fn fn) {
+    s_forward = fn;
+}
+
+static void out(const uint8_t *d, uint16_t n) {
+    if (s_forward && n) s_forward(d, n);
+}
+
+// Print the complete rows collected so far as one GS v 0 image.  A raster
+// line still being received moves to the start of the band.
+static void band_flush(void) {
+    if (s_band_rows > 0 && s_band_w > 0) {
+        uint8_t hdr[8] = { 0x1D, 0x76, 0x30, 0x00,
+                           (uint8_t)(s_band_w & 0xFF), (uint8_t)(s_band_w >> 8),
+                           (uint8_t)(s_band_rows & 0xFF), (uint8_t)(s_band_rows >> 8) };
+        out(hdr, sizeof(hdr));
+        out(s_band, (uint16_t)(s_band_w * s_band_rows));
+        s_printed = true;
+        ESP_LOGD(TAG, "Raster band -> GS v 0 %ux%u", s_band_w * 8, s_band_rows);
+        if (s_line_left > 0) {
+            memmove(s_band, s_band + s_band_rows * s_band_w, s_band_w);
+        }
+    }
+    s_band_rows = 0;
+}
+
+static void escpos_feed_dots(uint32_t dots) {
+    while (dots > 0) {
+        uint8_t n = dots > 255 ? 255 : (uint8_t)dots;
+        uint8_t cmd[3] = { 0x1B, 0x4A, n };     // ESC J n: feed n dots
+        out(cmd, sizeof(cmd));
+        dots -= n;
+    }
+}
+
+// Feed to the cutter and cut (GS V 65/66 0).
+static void escpos_cut(bool full) {
+    band_flush();
+    uint8_t cmd[4] = { 0x1D, 0x56, full ? 0x41 : 0x42, 0x00 };
+    out(cmd, sizeof(cmd));
+    s_printed = false;
+    ESP_LOGI(TAG, "Cut -> GS V %s", full ? "full" : "partial");
+}
+
+// Start a raster line of k bytes.
+static void line_begin(uint16_t k) {
+    uint16_t w = k > ESCPOS_MAX_WIDTH_BYTES ? ESCPOS_MAX_WIDTH_BYTES : k;
+    if (k == 0) {                       // blank line
+        if (s_band_w == 0) {
+            escpos_feed_dots(1);
+            return;
+        }
+        w = s_band_w;
+    }
+    if (w != s_band_w) {
+        band_flush();
+        s_band_w = w;
+    } else if ((uint32_t)(s_band_rows + 1) * w > BAND_BYTES) {
+        band_flush();
+    }
+    memset(s_band + s_band_rows * w, 0, w);
+    s_line_left = k;
+    s_line_col = 0;
+    if (k == 0) s_band_rows++;
+}
+
+static uint16_t line_data(const uint8_t *d, uint16_t n) {
+    uint16_t take = n < s_line_left ? n : s_line_left;
+    uint8_t *row = s_band + s_band_rows * s_band_w;
+    for (uint16_t i = 0; i < take; i++) {
+        uint16_t col = s_line_col + i;
+        if (col < s_band_w) row[col] = d[i];
+    }
+    s_line_col += take;
+    s_line_left -= take;
+    if (s_line_left == 0) s_band_rows++;
+    return take;
+}
+
+static uint16_t image_data(const uint8_t *d, uint16_t n) {
+    uint16_t take = (uint32_t)n < s_img_left ? n : (uint16_t)s_img_left;
+    if (s_img_w <= ESCPOS_MAX_WIDTH_BYTES) {
+        out(d, take);
+    } else {
+        // Clip each row to the printable width.
+        uint16_t i = 0;
+        while (i < take) {
+            uint16_t seg = s_img_w - s_img_col;
+            if (seg > take - i) seg = take - i;
+            if (s_img_col < ESCPOS_MAX_WIDTH_BYTES) {
+                uint16_t keep = ESCPOS_MAX_WIDTH_BYTES - s_img_col;
+                out(d + i, keep < seg ? keep : seg);
+            }
+            s_img_col = (uint16_t)((s_img_col + seg) % s_img_w);
+            i += seg;
+        }
+    }
+    s_img_left -= take;
+    return take;
+}
+
+// Index of the NUL ending a parameter that starts at `from`, or -1.
+static int find_param_end(const uint8_t *d, uint16_t len, uint16_t from) {
+    for (uint16_t i = from; i < len && i < from + RASTER_PARAM_MAX; i++) {
+        if (d[i] == 0x00) return i;
+    }
+    return -1;
+}
+
+static uint32_t parse_ascii_num(const uint8_t *d, int n) {
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) {
+        if (d[i] >= '0' && d[i] <= '9') v = v * 10 + (d[i] - '0');
+    }
+    return v;
+}
+
+// Commands inside raster mode that the rest of the parser answers or
+// forwards (status, checked block, model info, init).
+static bool is_parser_command(const uint8_t *d, uint16_t len) {
+    if (d[0] == 0x17) return true;                                    // ETB
+    if (len < 2) return false;
+    if (d[0] == 0x10) return d[1] == 0x04 || d[1] == 0x05 || d[1] == 0x18;
+    if (d[0] != 0x1B) return false;
+    switch (d[1]) {
+    case 0x1D: return len >= 3 && d[2] == 0x03;     // ESC GS ETX
+    case 0x23: return len >= 3 && d[2] == 0x2A;     // ESC # *
+    case 0x1E: return len >= 3 && d[2] == 0x45;     // ESC RS E
+    case 0x17: return len >= 3 && d[2] == 0x61;     // ESC ETB a
+    case 0x06: case 0x40: return true;              // ESC ACK SOH, ESC @
+    default:   return false;
+    }
+}
+
+/* Translate Star print data.  Returns bytes consumed (output already sent to
+ * the printer) or 0 if the bytes are not print data handled here.  A command
+ * cut short at the end of the buffer only arrives here when the caller is
+ * flushing its tail; it is dropped. */
+static int translate_print_data(const uint8_t *d, uint16_t len) {
+    if (s_img_left > 0)  return image_data(d, len);
+    if (s_line_left > 0) return line_data(d, len);
+
+    // ESC * r <x> ... — Star Graphic (raster) mode commands
+    if (len >= 3 && d[0] == 0x1B && d[1] == 0x2A && d[2] == 0x72) {
+        if (len < 4) return len;
+        uint8_t c = d[3];
+        switch (c) {
+        case 'A':
+            band_flush();
+            s_raster = true;
+            ESP_LOGI(TAG, "Star raster mode on");
+            return 4;
+        case 'B':
+            band_flush();
+            if (s_printed) escpos_cut(false);  // end of document
+            if (s_raster) ESP_LOGI(TAG, "Star raster mode off");
+            s_raster = false;
+            return 4;
+        case 'R':                       // initialize raster mode
+            band_flush();
+            return 4;
+        case 'C':                       // clear raster data not yet printed
+            s_band_rows = 0;
+            return 4;
+        default:
+            break;
+        }
+        uint16_t from = (c == 'm') ? 5 : 4;   // ESC * r m l / m r take 2 letters
+        int end = find_param_end(d, len, from);
+        if (end < 0) return (len >= from + RASTER_PARAM_MAX) ? 4 : len;
+        uint32_t n = parse_ascii_num(d + from, end - from);
+        if (c == 'Y') {                       // move vertically n dots
+            band_flush();
+            escpos_feed_dots(n);
+        } else {
+            ESP_LOGD(TAG, "Ignored: ESC * r %c%s %u", c, c == 'm' ? (d[4] == 'l' ? "l" : "r") : "", n);
+        }
+        return end + 1;
+    }
+
+    // ESC FF n — Star form feed (n=0) / end of document (n=4: EOT mode, cut)
+    if (len >= 2 && d[0] == 0x1B && d[1] == 0x0C) {
+        if (len < 3) return len;
+        band_flush();
+        if (d[2] == 0x04) escpos_cut(false);
+        return 3;
+    }
+
+    // ESC d n — Star cut: 0 full, 1 partial, 2 feed+full, 3 feed+partial.
+    // (ESC/POS would read this as "feed n lines".)
+    if (len >= 2 && d[0] == 0x1B && d[1] == 0x64) {
+        if (len < 3) return len;
+        escpos_cut(d[2] == 0 || d[2] == 2);
+        return 3;
+    }
+
+    // ESC GS S m xL xH yL yH n d1..dk — StarPRNT raster image
+    if (len >= 3 && d[0] == 0x1B && d[1] == 0x1D && d[2] == 0x53) {
+        if (len < 9) return len;
+        band_flush();
+        uint16_t w = d[4] | (d[5] << 8);
+        uint16_t h = d[6] | (d[7] << 8);
+        ESP_LOGI(TAG, "StarPRNT image m=%u %ux%u n=%u -> GS v 0", d[3], w * 8, h, d[8]);
+        if (w == 0 || h == 0) return 9;
+        uint16_t ow = w > ESCPOS_MAX_WIDTH_BYTES ? ESCPOS_MAX_WIDTH_BYTES : w;
+        uint8_t hdr[8] = { 0x1D, 0x76, 0x30, 0x00,
+                           (uint8_t)(ow & 0xFF), (uint8_t)(ow >> 8),
+                           (uint8_t)(h & 0xFF), (uint8_t)(h >> 8) };
+        out(hdr, sizeof(hdr));
+        s_img_left = (uint32_t)w * h;
+        s_img_w = w;
+        s_img_col = 0;
+        s_printed = true;
+        return 9;
+    }
+
+    if (!s_raster) return 0;
+
+    // Inside raster mode: raster lines, a few parser commands, nothing else.
+    if (d[0] == 'b' || d[0] == 'k') {
+        if (len < 3) return len;
+        line_begin(d[1] | (d[2] << 8));
+        return 3;
+    }
+    if (is_parser_command(d, len)) {
+        band_flush();       // print what came before, in order
+        return 0;
+    }
+    if (d[0] == 0x1B || d[0] == 0x10) {
+        ESP_LOGD(TAG, "Dropped in raster mode: %02X %02X", d[0], len > 1 ? d[1] : 0);
+        return len >= 2 ? 2 : 1;
+    }
+    return 1;   // stray byte between raster lines
+}
+
+bool star_translate_streaming(void) {
+    return star_bridge_get_mode() == GENERIC_MODE &&
+           (s_img_left > 0 || s_line_left > 0);
+}
+
+uint16_t star_translate_incomplete_len(const uint8_t *d, uint16_t len) {
+    if (len == 0 || star_bridge_get_mode() != GENERIC_MODE) return 0;
+    if (s_img_left > 0 || s_line_left > 0) return 0;
+    if (d[0] == 0x1B) {
+        if (len < 2) return 2;
+        switch (d[1]) {
+        case 0x2A: {
+            if (len < 3) return 3;
+            if (d[2] != 0x72) return 0;
+            if (len < 4) return 4;
+            uint8_t c = d[3];
+            if (c == 'A' || c == 'B' || c == 'R' || c == 'C') return 0;
+            uint16_t from = (c == 'm') ? 5 : 4;
+            if (len <= from) return from + 1;
+            if (find_param_end(d, len, from) < 0 && len < from + RASTER_PARAM_MAX) return len + 1;
+            return 0;
+        }
+        case 0x0C: case 0x64:
+            return len < 3 ? 3 : 0;
+        case 0x1D:
+            if (len < 3) return 3;
+            return (d[2] == 0x53 && len < 9) ? 9 : 0;
+        default:
+            return 0;
+        }
+    }
+    if (s_raster && (d[0] == 'b' || d[0] == 'k') && len < 3) return 3;
     return 0;
+}
+
+void star_translate_flush(void) {
+    if (star_bridge_get_mode() == GENERIC_MODE) band_flush();
+}
+
+void star_translate_reset(void) {
+    s_raster = false;
+    s_printed = false;
+    s_band_w = 0;
+    s_band_rows = 0;
+    s_line_left = 0;
+    s_line_col = 0;
+    s_img_left = 0;
+    s_img_col = 0;
 }
 
 /* ─── Strip / handle Star proprietary commands for generic mode ── */
@@ -506,6 +840,12 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
     {
         star_bridge_mode_t mode = star_bridge_get_mode();
         if (mode == STARLINE_MODE) return 0;
+    }
+
+    /* ── 0. Star print data (raster, cuts) → ESC/POS */
+    {
+        int r = translate_print_data(data, len);
+        if (r != 0) return r;
     }
 
     /* ── 1. Strip / handle Star proprietary commands (no ESC/OS equiv.) */

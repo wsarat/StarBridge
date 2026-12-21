@@ -101,6 +101,33 @@ uint32_t star_bridge_get_query_interval_ms(void);
 // Main dispatch — called from try_handle_locally() in main.c.
 int star_translate_command(const uint8_t *data, uint16_t len);
 
+/* ─── Print data translation (generic mode) ─────────────────────────
+
+   Star raster graphics (ESC * r ... / b n1 n2 lines, StarPRNT ESC GS S)
+   become ESC/POS GS v 0 images, Star cuts (ESC d n, ESC FF EOT) become
+   GS V.  The translated bytes are sent with the forward function.
+   All calls come from the parser, one buffer pass at a time.
+*/
+
+typedef bool (*star_forward_fn)(const uint8_t *data, uint16_t len);
+
+// Where translated print data goes (main.c: forward_to_wifi_printer).
+void star_translate_set_forward(star_forward_fn fn);
+
+// True while the bytes that follow are image data of a command already
+// started (never hold them back as a split command).
+bool star_translate_streaming(void);
+
+// If data starts with part of a print command the translator parses, the
+// length needed to parse it (> len); otherwise 0.
+uint16_t star_translate_incomplete_len(const uint8_t *data, uint16_t len);
+
+// Print raster lines collected so far.  Call at the end of a buffer pass.
+void star_translate_flush(void);
+
+// Forget raster state (new client connection).
+void star_translate_reset(void);
+
 /* ─── ASB synthesis helpers (used internally by the translator) ──────
 
    These functions are exported for testing / diagnostics.  They are also

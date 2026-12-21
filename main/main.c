@@ -371,7 +371,8 @@ static uint16_t find_next_command_boundary(const uint8_t *data, uint16_t len, ui
         if (data[i] == 0x1B && i + 1 < len) {
             uint8_t b2 = data[i+1];
             if (b2 == 0x1D || b2 == 0x23 || b2 == 0x2A || b2 == 0x1E || b2 == 0x06 ||
-                b2 == 0x40 || b2 == 0x49 || b2 == 0x17) return i;
+                b2 == 0x40 || b2 == 0x49 || b2 == 0x17 ||
+                b2 == 0x0C || b2 == 0x64) return i;   // ESC FF / ESC d: Star cuts
         }
     }
     return len;
@@ -383,6 +384,12 @@ static uint16_t find_next_command_boundary(const uint8_t *data, uint16_t len, ui
 // Used to hold back a command split across two BT packets instead of
 // forwarding its first half to the printer as print data.
 static uint16_t incomplete_command_len(const uint8_t *d, uint16_t len) {
+    // Generic mode: image data of a command already started, or a Star print
+    // command the translator needs whole.
+    if (star_translate_streaming()) return 0;
+    uint16_t xlate_need = star_translate_incomplete_len(d, len);
+    if (xlate_need > len) return xlate_need;
+
     uint16_t need = 0;
     if (d[0] == 0x10) {
         if (len < 2) return 2;
@@ -725,10 +732,12 @@ static void frontend_process(frontend_t *f, bool flush_tail) {
         etb_state = 0;
         ESP_LOGI(TAG, "New %s client %s, resolving model info", f->source, f->client);
         resolve_model_info(f->client_mac);
+        star_translate_reset();
     }
 
     s_client_send = f->send;
     f->holding_tail = process_buffer(f->buf, &f->buf_len, flush_tail);
+    star_translate_flush();   // print raster lines translated in this pass
     if (f->holding_tail) f->hold_since = xTaskGetTickCount();
     s_client_send = bt_spp_send;
 
@@ -845,6 +854,7 @@ void app_main(void) {
     settings_load(&settings);
 
     /* Initialize bridge mode (generic ESC/POS translator). */
+    star_translate_set_forward(forward_to_wifi_printer);
     star_bridge_set_mode(
         settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC
             ? GENERIC_MODE : STARLINE_MODE);

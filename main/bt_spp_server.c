@@ -216,10 +216,12 @@ void bt_init_with_star_mac(void) {
     esp_err_t ret_mac = esp_base_mac_addr_set(star_mac);
     ESP_LOGI(TAG, "Set base MAC result: %d (MAC: " MACSTR ")", ret_mac, MAC2STR(star_mac));
 
-    // Initialize BT controller (BTDM mode - Classic + BLE for compatibility)
+    // Classic Bluetooth only (SPP): BLE is never used, and its controller
+    // memory goes back to the heap, which the WiFi + BT + web server need.
+    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BTDM));
+    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT));
 
     // Initialize Bluedroid
     ESP_ERROR_CHECK(esp_bluedroid_init());
