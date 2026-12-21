@@ -26,6 +26,8 @@ Written for the StarBridge ESP32 firmware.  Handles: DoorDash, GrubHub, Square t
 */
 
 #include <string.h>
+#include <stdlib.h>
+#include <stddef.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -465,127 +467,140 @@ static int query_generic_for_status(uint8_t query_type) {
      Star line mode cut: ESC d n
 
    An ESC/POS printer understands none of these, and some collide with ESC/POS
-   commands (Star's ESC d n cuts; ESC/POS feeds n lines).  In generic mode
-   raster lines are collected into bands and sent as GS v 0 images, and cuts
-   become GS V.  Lines wider than an 80 mm printer (72 bytes = 576 dots) are
-   clipped on the right.
+   commands (Star's ESC d n cuts; ESC/POS feeds n lines).  Raster lines are
+   collected into bands and sent as GS v 0 images, and cuts become GS V.
+   Lines wider than an 80 mm printer (72 bytes = 576 dots) are clipped on the
+   right.
+
+   One converter instance (raster_xlate_t) serves the main printer in generic
+   mode; the second printer (mirror_printer.c) gets its own through the
+   escpos_conv_* stream API below.
 */
 
 #define ESCPOS_MAX_WIDTH_BYTES 72                    // 576 dots, 80 mm paper
-#define BAND_BYTES   (ESCPOS_MAX_WIDTH_BYTES * 64)   // up to 64 rows per image
+#define BAND_ROWS    32                              // rows per GS v 0 image
+#define BAND_BYTES   (ESCPOS_MAX_WIDTH_BYTES * BAND_ROWS)
 #define RASTER_PARAM_MAX 32                          // longest ESC * r ... NUL
 
-static star_forward_fn s_forward = NULL;
+typedef struct {
+    star_forward_fn out;     // where the ESC/POS bytes go
+    bool     raster;         // between ESC * r A and ESC * r B
+    bool     printed;        // image data sent since the last cut
+    uint16_t band_w;         // bytes per row of the band (clipped width)
+    uint16_t band_rows;      // complete rows in the band
+    uint16_t line_left;      // bytes of the current raster line still to come
+    uint16_t line_col;       // bytes of the current raster line received
+    uint32_t img_left;       // ESC GS S image bytes still to come
+    uint16_t img_w;          // ESC GS S bytes per row (source width)
+    uint16_t img_col;        // position within the current ESC GS S row
+    uint8_t  band[BAND_BYTES];
+} raster_xlate_t;
 
-static bool     s_raster;        // between ESC * r A and ESC * r B
-static bool     s_printed;       // image data sent since the last cut
-static uint8_t  s_band[BAND_BYTES];
-static uint16_t s_band_w;        // bytes per row of the band (clipped width)
-static uint16_t s_band_rows;     // complete rows in the band
-static uint16_t s_line_left;     // bytes of the current raster line still to come
-static uint16_t s_line_col;      // bytes of the current raster line received
-static uint32_t s_img_left;      // ESC GS S image bytes still to come
-static uint16_t s_img_w;         // ESC GS S bytes per row (source width)
-static uint16_t s_img_col;       // position within the current ESC GS S row
+static raster_xlate_t s_main_x;   // main printer (generic mode)
 
-void star_translate_set_forward(star_forward_fn fn) {
-    s_forward = fn;
+static void xlate_reset(raster_xlate_t *x) {
+    star_forward_fn out = x->out;
+    memset(x, 0, offsetof(raster_xlate_t, band));
+    x->out = out;
 }
 
-static void out(const uint8_t *d, uint16_t n) {
-    if (s_forward && n) s_forward(d, n);
+void star_translate_set_forward(star_forward_fn fn) {
+    s_main_x.out = fn;
+}
+
+static void out(raster_xlate_t *x, const uint8_t *d, uint16_t n) {
+    if (x->out && n) x->out(d, n);
 }
 
 // Print the complete rows collected so far as one GS v 0 image.  A raster
 // line still being received moves to the start of the band.
-static void band_flush(void) {
-    if (s_band_rows > 0 && s_band_w > 0) {
+static void band_flush(raster_xlate_t *x) {
+    if (x->band_rows > 0 && x->band_w > 0) {
         uint8_t hdr[8] = { 0x1D, 0x76, 0x30, 0x00,
-                           (uint8_t)(s_band_w & 0xFF), (uint8_t)(s_band_w >> 8),
-                           (uint8_t)(s_band_rows & 0xFF), (uint8_t)(s_band_rows >> 8) };
-        out(hdr, sizeof(hdr));
-        out(s_band, (uint16_t)(s_band_w * s_band_rows));
-        s_printed = true;
-        ESP_LOGD(TAG, "Raster band -> GS v 0 %ux%u", s_band_w * 8, s_band_rows);
-        if (s_line_left > 0) {
-            memmove(s_band, s_band + s_band_rows * s_band_w, s_band_w);
+                           (uint8_t)(x->band_w & 0xFF), (uint8_t)(x->band_w >> 8),
+                           (uint8_t)(x->band_rows & 0xFF), (uint8_t)(x->band_rows >> 8) };
+        out(x, hdr, sizeof(hdr));
+        out(x, x->band, (uint16_t)(x->band_w * x->band_rows));
+        x->printed = true;
+        if (x->line_left > 0) {
+            memmove(x->band, x->band + x->band_rows * x->band_w, x->band_w);
         }
     }
-    s_band_rows = 0;
+    x->band_rows = 0;
 }
 
-static void escpos_feed_dots(uint32_t dots) {
+static void escpos_feed_dots(raster_xlate_t *x, uint32_t dots) {
     while (dots > 0) {
         uint8_t n = dots > 255 ? 255 : (uint8_t)dots;
         uint8_t cmd[3] = { 0x1B, 0x4A, n };     // ESC J n: feed n dots
-        out(cmd, sizeof(cmd));
+        out(x, cmd, sizeof(cmd));
         dots -= n;
     }
 }
 
 // Feed to the cutter and cut (GS V 65/66 0).
-static void escpos_cut(bool full) {
-    band_flush();
+static void escpos_cut(raster_xlate_t *x, bool full) {
+    band_flush(x);
     uint8_t cmd[4] = { 0x1D, 0x56, full ? 0x41 : 0x42, 0x00 };
-    out(cmd, sizeof(cmd));
-    s_printed = false;
+    out(x, cmd, sizeof(cmd));
+    x->printed = false;
     ESP_LOGI(TAG, "Cut -> GS V %s", full ? "full" : "partial");
 }
 
 // Start a raster line of k bytes.
-static void line_begin(uint16_t k) {
+static void line_begin(raster_xlate_t *x, uint16_t k) {
     uint16_t w = k > ESCPOS_MAX_WIDTH_BYTES ? ESCPOS_MAX_WIDTH_BYTES : k;
     if (k == 0) {                       // blank line
-        if (s_band_w == 0) {
-            escpos_feed_dots(1);
+        if (x->band_w == 0) {
+            escpos_feed_dots(x, 1);
             return;
         }
-        w = s_band_w;
+        w = x->band_w;
     }
-    if (w != s_band_w) {
-        band_flush();
-        s_band_w = w;
-    } else if ((uint32_t)(s_band_rows + 1) * w > BAND_BYTES) {
-        band_flush();
+    if (w != x->band_w) {
+        band_flush(x);
+        x->band_w = w;
+    } else if ((uint32_t)(x->band_rows + 1) * w > BAND_BYTES) {
+        band_flush(x);
     }
-    memset(s_band + s_band_rows * w, 0, w);
-    s_line_left = k;
-    s_line_col = 0;
-    if (k == 0) s_band_rows++;
+    memset(x->band + x->band_rows * w, 0, w);
+    x->line_left = k;
+    x->line_col = 0;
+    if (k == 0) x->band_rows++;
 }
 
-static uint16_t line_data(const uint8_t *d, uint16_t n) {
-    uint16_t take = n < s_line_left ? n : s_line_left;
-    uint8_t *row = s_band + s_band_rows * s_band_w;
+static uint16_t line_data(raster_xlate_t *x, const uint8_t *d, uint16_t n) {
+    uint16_t take = n < x->line_left ? n : x->line_left;
+    uint8_t *row = x->band + x->band_rows * x->band_w;
     for (uint16_t i = 0; i < take; i++) {
-        uint16_t col = s_line_col + i;
-        if (col < s_band_w) row[col] = d[i];
+        uint16_t col = x->line_col + i;
+        if (col < x->band_w) row[col] = d[i];
     }
-    s_line_col += take;
-    s_line_left -= take;
-    if (s_line_left == 0) s_band_rows++;
+    x->line_col += take;
+    x->line_left -= take;
+    if (x->line_left == 0) x->band_rows++;
     return take;
 }
 
-static uint16_t image_data(const uint8_t *d, uint16_t n) {
-    uint16_t take = (uint32_t)n < s_img_left ? n : (uint16_t)s_img_left;
-    if (s_img_w <= ESCPOS_MAX_WIDTH_BYTES) {
-        out(d, take);
+static uint16_t image_data(raster_xlate_t *x, const uint8_t *d, uint16_t n) {
+    uint16_t take = (uint32_t)n < x->img_left ? n : (uint16_t)x->img_left;
+    if (x->img_w <= ESCPOS_MAX_WIDTH_BYTES) {
+        out(x, d, take);
     } else {
         // Clip each row to the printable width.
         uint16_t i = 0;
         while (i < take) {
-            uint16_t seg = s_img_w - s_img_col;
+            uint16_t seg = x->img_w - x->img_col;
             if (seg > take - i) seg = take - i;
-            if (s_img_col < ESCPOS_MAX_WIDTH_BYTES) {
-                uint16_t keep = ESCPOS_MAX_WIDTH_BYTES - s_img_col;
-                out(d + i, keep < seg ? keep : seg);
+            if (x->img_col < ESCPOS_MAX_WIDTH_BYTES) {
+                uint16_t keep = ESCPOS_MAX_WIDTH_BYTES - x->img_col;
+                out(x, d + i, keep < seg ? keep : seg);
             }
-            s_img_col = (uint16_t)((s_img_col + seg) % s_img_w);
+            x->img_col = (uint16_t)((x->img_col + seg) % x->img_w);
             i += seg;
         }
     }
-    s_img_left -= take;
+    x->img_left -= take;
     return take;
 }
 
@@ -622,13 +637,17 @@ static bool is_parser_command(const uint8_t *d, uint16_t len) {
     }
 }
 
-/* Translate Star print data.  Returns bytes consumed (output already sent to
- * the printer) or 0 if the bytes are not print data handled here.  A command
- * cut short at the end of the buffer only arrives here when the caller is
- * flushing its tail; it is dropped. */
-static int translate_print_data(const uint8_t *d, uint16_t len) {
-    if (s_img_left > 0)  return image_data(d, len);
-    if (s_line_left > 0) return line_data(d, len);
+static bool xlate_streaming(const raster_xlate_t *x) {
+    return x->img_left > 0 || x->line_left > 0;
+}
+
+/* Translate Star print data.  Returns bytes consumed (output already sent)
+ * or 0 if the bytes are not print data handled here.  A command cut short
+ * at the end of the buffer only arrives here when the caller is flushing
+ * its tail; it is dropped. */
+static int translate_print_data(raster_xlate_t *x, const uint8_t *d, uint16_t len) {
+    if (x->img_left > 0)  return image_data(x, d, len);
+    if (x->line_left > 0) return line_data(x, d, len);
 
     // ESC * r <x> ... — Star Graphic (raster) mode commands
     if (len >= 3 && d[0] == 0x1B && d[1] == 0x2A && d[2] == 0x72) {
@@ -636,21 +655,20 @@ static int translate_print_data(const uint8_t *d, uint16_t len) {
         uint8_t c = d[3];
         switch (c) {
         case 'A':
-            band_flush();
-            s_raster = true;
-            ESP_LOGI(TAG, "Star raster mode on");
+            band_flush(x);
+            x->raster = true;
+            ESP_LOGD(TAG, "Star raster mode on");
             return 4;
         case 'B':
-            band_flush();
-            if (s_printed) escpos_cut(false);  // end of document
-            if (s_raster) ESP_LOGI(TAG, "Star raster mode off");
-            s_raster = false;
+            band_flush(x);
+            if (x->printed) escpos_cut(x, false);  // end of document
+            x->raster = false;
             return 4;
         case 'R':                       // initialize raster mode
-            band_flush();
+            band_flush(x);
             return 4;
         case 'C':                       // clear raster data not yet printed
-            s_band_rows = 0;
+            x->band_rows = 0;
             return 4;
         default:
             break;
@@ -658,12 +676,9 @@ static int translate_print_data(const uint8_t *d, uint16_t len) {
         uint16_t from = (c == 'm') ? 5 : 4;   // ESC * r m l / m r take 2 letters
         int end = find_param_end(d, len, from);
         if (end < 0) return (len >= from + RASTER_PARAM_MAX) ? 4 : len;
-        uint32_t n = parse_ascii_num(d + from, end - from);
         if (c == 'Y') {                       // move vertically n dots
-            band_flush();
-            escpos_feed_dots(n);
-        } else {
-            ESP_LOGD(TAG, "Ignored: ESC * r %c%s %u", c, c == 'm' ? (d[4] == 'l' ? "l" : "r") : "", n);
+            band_flush(x);
+            escpos_feed_dots(x, parse_ascii_num(d + from, end - from));
         }
         return end + 1;
     }
@@ -671,8 +686,8 @@ static int translate_print_data(const uint8_t *d, uint16_t len) {
     // ESC FF n — Star form feed (n=0) / end of document (n=4: EOT mode, cut)
     if (len >= 2 && d[0] == 0x1B && d[1] == 0x0C) {
         if (len < 3) return len;
-        band_flush();
-        if (d[2] == 0x04) escpos_cut(false);
+        band_flush(x);
+        if (d[2] == 0x04) escpos_cut(x, false);
         return 3;
     }
 
@@ -680,14 +695,14 @@ static int translate_print_data(const uint8_t *d, uint16_t len) {
     // (ESC/POS would read this as "feed n lines".)
     if (len >= 2 && d[0] == 0x1B && d[1] == 0x64) {
         if (len < 3) return len;
-        escpos_cut(d[2] == 0 || d[2] == 2);
+        escpos_cut(x, d[2] == 0 || d[2] == 2);
         return 3;
     }
 
     // ESC GS S m xL xH yL yH n d1..dk — StarPRNT raster image
     if (len >= 3 && d[0] == 0x1B && d[1] == 0x1D && d[2] == 0x53) {
         if (len < 9) return len;
-        band_flush();
+        band_flush(x);
         uint16_t w = d[4] | (d[5] << 8);
         uint16_t h = d[6] | (d[7] << 8);
         ESP_LOGI(TAG, "StarPRNT image m=%u %ux%u n=%u -> GS v 0", d[3], w * 8, h, d[8]);
@@ -696,24 +711,24 @@ static int translate_print_data(const uint8_t *d, uint16_t len) {
         uint8_t hdr[8] = { 0x1D, 0x76, 0x30, 0x00,
                            (uint8_t)(ow & 0xFF), (uint8_t)(ow >> 8),
                            (uint8_t)(h & 0xFF), (uint8_t)(h >> 8) };
-        out(hdr, sizeof(hdr));
-        s_img_left = (uint32_t)w * h;
-        s_img_w = w;
-        s_img_col = 0;
-        s_printed = true;
+        out(x, hdr, sizeof(hdr));
+        x->img_left = (uint32_t)w * h;
+        x->img_w = w;
+        x->img_col = 0;
+        x->printed = true;
         return 9;
     }
 
-    if (!s_raster) return 0;
+    if (!x->raster) return 0;
 
     // Inside raster mode: raster lines, a few parser commands, nothing else.
     if (d[0] == 'b' || d[0] == 'k') {
         if (len < 3) return len;
-        line_begin(d[1] | (d[2] << 8));
+        line_begin(x, d[1] | (d[2] << 8));
         return 3;
     }
     if (is_parser_command(d, len)) {
-        band_flush();       // print what came before, in order
+        band_flush(x);      // print what came before, in order
         return 0;
     }
     if (d[0] == 0x1B || d[0] == 0x10) {
@@ -723,14 +738,9 @@ static int translate_print_data(const uint8_t *d, uint16_t len) {
     return 1;   // stray byte between raster lines
 }
 
-bool star_translate_streaming(void) {
-    return star_bridge_get_mode() == GENERIC_MODE &&
-           (s_img_left > 0 || s_line_left > 0);
-}
-
-uint16_t star_translate_incomplete_len(const uint8_t *d, uint16_t len) {
-    if (len == 0 || star_bridge_get_mode() != GENERIC_MODE) return 0;
-    if (s_img_left > 0 || s_line_left > 0) return 0;
+// Bytes needed to parse a print command that starts at d (> len), or 0.
+static uint16_t xlate_incomplete_len(const raster_xlate_t *x, const uint8_t *d, uint16_t len) {
+    if (len == 0 || xlate_streaming(x)) return 0;
     if (d[0] == 0x1B) {
         if (len < 2) return 2;
         switch (d[1]) {
@@ -754,23 +764,152 @@ uint16_t star_translate_incomplete_len(const uint8_t *d, uint16_t len) {
             return 0;
         }
     }
-    if (s_raster && (d[0] == 'b' || d[0] == 'k') && len < 3) return 3;
+    if (x->raster && (d[0] == 'b' || d[0] == 'k') && len < 3) return 3;
     return 0;
 }
 
+bool star_translate_streaming(void) {
+    return star_bridge_get_mode() == GENERIC_MODE && xlate_streaming(&s_main_x);
+}
+
+uint16_t star_translate_incomplete_len(const uint8_t *d, uint16_t len) {
+    if (star_bridge_get_mode() != GENERIC_MODE) return 0;
+    return xlate_incomplete_len(&s_main_x, d, len);
+}
+
 void star_translate_flush(void) {
-    if (star_bridge_get_mode() == GENERIC_MODE) band_flush();
+    if (star_bridge_get_mode() == GENERIC_MODE) band_flush(&s_main_x);
 }
 
 void star_translate_reset(void) {
-    s_raster = false;
-    s_printed = false;
-    s_band_w = 0;
-    s_band_rows = 0;
-    s_line_left = 0;
-    s_line_col = 0;
-    s_img_left = 0;
-    s_img_col = 0;
+    xlate_reset(&s_main_x);
+}
+
+/* ─── Stream converter (second printer) ───────────────────────────────
+
+   Converts the tablet's raw Star byte stream to ESC/POS on its own, without
+   the main parser: print data as above, Star-only commands (status queries,
+   checked-block counters, model info) dropped, everything else (text,
+   ESC/POS commands) passed through.  A command split across two feeds is
+   kept in `carry` until the rest arrives.
+*/
+
+struct escpos_conv {
+    raster_xlate_t x;
+    uint16_t carry_len;
+    uint8_t  carry[64];
+};
+
+escpos_conv_t *escpos_conv_new(star_forward_fn out) {
+    escpos_conv_t *c = calloc(1, sizeof(*c));
+    if (c) c->x.out = out;
+    return c;
+}
+
+void escpos_conv_free(escpos_conv_t *c) {
+    free(c);
+}
+
+void escpos_conv_reset(escpos_conv_t *c) {
+    if (!c) return;
+    xlate_reset(&c->x);
+    c->carry_len = 0;
+}
+
+void escpos_conv_flush(escpos_conv_t *c) {
+    if (c) band_flush(&c->x);
+}
+
+// Bytes needed to recognise a Star-only command at d (> len), or 0.
+static uint16_t star_only_need(const uint8_t *d, uint16_t len) {
+    uint16_t need = 0;
+    if (d[0] == 0x10) {
+        if (len < 2) return 2;
+        if (d[1] == 0x04 || d[1] == 0x05 || d[1] == 0x18) need = 3;
+    } else if (d[0] == 0x1B) {
+        if (len < 2) return 2;
+        switch (d[1]) {
+        case 0x1D: if (len < 3) return 3; if (d[2] == 0x03) need = 6; break;
+        case 0x23: if (len < 3) return 3; if (d[2] == 0x2A) need = 5; break;
+        case 0x1E: if (len < 3) return 3; if (d[2] == 0x45) need = 4; break;
+        case 0x17: if (len < 3) return 3; if (d[2] == 0x61) need = 4; break;
+        case 0x06: need = 3; break;
+        default: break;
+        }
+    }
+    return need > len ? need : 0;
+}
+
+// Length of the Star-only command at d (dropped), or 0.
+static uint16_t star_only_len(const uint8_t *d, uint16_t len) {
+    if (d[0] == 0x17) return 1;                                         // ETB
+    if (len >= 3 && d[0] == 0x10 &&
+        (d[1] == 0x04 || d[1] == 0x05 || d[1] == 0x18)) return 3;       // DLE EOT/ENQ/DC4
+    if (len < 3 || d[0] != 0x1B) return 0;
+    if (d[1] == 0x1D && d[2] == 0x03) return len >= 6 ? 6 : 0;          // ESC GS ETX s n1 n2
+    if (d[1] == 0x23 && d[2] == 0x2A) return len >= 5 ? 5 : 0;          // ESC # * (model info)
+    if (d[1] == 0x1E && d[2] == 0x45) return len >= 4 ? 4 : 0;          // ESC RS E n
+    if (d[1] == 0x17 && d[2] == 0x61) return len >= 4 ? 4 : 0;          // ESC ETB a n
+    if (d[1] == 0x06) return 3;                                         // ESC ACK SOH
+    return 0;
+}
+
+// Convert from d; returns bytes consumed, or 0 if more bytes are needed.
+static uint16_t conv_step(escpos_conv_t *c, const uint8_t *d, uint16_t len) {
+    raster_xlate_t *x = &c->x;
+    if (xlate_streaming(x)) return (uint16_t)translate_print_data(x, d, len);
+
+    uint16_t need = xlate_incomplete_len(x, d, len);
+    if (need == 0) need = star_only_need(d, len);
+    if (need > len) return 0;
+
+    int r = translate_print_data(x, d, len);
+    if (r > 0) return (uint16_t)r;
+    uint16_t drop = star_only_len(d, len);
+    if (drop) return drop;
+
+    // ESC/POS commands and text: pass through, up to the next byte that may
+    // start a command.
+    uint16_t i = (d[0] == 0x1B || d[0] == 0x10) ? (len >= 2 ? 2 : 1) : 1;
+    while (i < len && d[i] != 0x1B && d[i] != 0x10 && d[i] != 0x17) i++;
+    out(x, d, i);
+    return i;
+}
+
+void escpos_conv_feed(escpos_conv_t *c, const uint8_t *data, uint16_t len) {
+    if (!c || !data) return;
+    uint16_t pos = 0;
+    if (c->carry_len) {
+        // Finish the split command with the first bytes of the new data.
+        uint8_t tmp[sizeof(c->carry) + 64];
+        uint16_t take = len < 64 ? len : 64;
+        memcpy(tmp, c->carry, c->carry_len);
+        memcpy(tmp + c->carry_len, data, take);
+        uint16_t tl = c->carry_len + take, p = 0;
+        while (p < c->carry_len) {
+            uint16_t r = conv_step(c, tmp + p, tl - p);
+            if (r > 0) { p += r; continue; }
+            if (take == len && tl - p <= sizeof(c->carry)) {   // still incomplete
+                memmove(c->carry, tmp + p, tl - p);
+                c->carry_len = tl - p;
+                return;
+            }
+            p++;   // not a command that fits: drop a byte
+        }
+        pos = p - c->carry_len;
+        c->carry_len = 0;
+    }
+    while (pos < len) {
+        uint16_t r = conv_step(c, data + pos, len - pos);
+        if (r > 0) { pos += r; continue; }
+        uint16_t rest = len - pos;
+        if (rest <= sizeof(c->carry)) {
+            memcpy(c->carry, data + pos, rest);
+            c->carry_len = rest;
+            return;
+        }
+        pos++;
+    }
 }
 
 /* ─── Strip / handle Star proprietary commands for generic mode ── */
@@ -844,7 +983,7 @@ int star_translate_command(const uint8_t *data, uint16_t len) {
 
     /* ── 0. Star print data (raster, cuts) → ESC/POS */
     {
-        int r = translate_print_data(data, len);
+        int r = translate_print_data(&s_main_x, data, len);
         if (r != 0) return r;
     }
 

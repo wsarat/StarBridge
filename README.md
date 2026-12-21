@@ -6,6 +6,7 @@ ESP32 Bluetooth-to-WiFi bridge that emulates a Star TSP100IV printer over Blueto
 
 - Emulates Star TSP100IV over Bluetooth Classic (SPP)
 - Forwards ESC/POS data to a WiFi printer on port 9100
+- Second printer (optional): a copy of every receipt on another Star or Epson/ESC/POS printer
 - Generic mode: translates Star print data (raster graphics, cuts, status) for ESC/POS printers such as Epson TM-m30III — tested with a DoorDash tablet
 - Supports GrubHub and StarPRINT apps (beginCheckedBlock / endCheckedBlock)
 - Web UI for configuration (http://&lt;esp32-ip&gt;)
@@ -13,6 +14,15 @@ ESP32 Bluetooth-to-WiFi bridge that emulates a Star TSP100IV printer over Blueto
 - Printer identified by MAC address for persistent connection across DHCP changes
 - Setup AP mode: press button G39 at boot (or leave no SSID configured) to enter AP mode at `192.168.4.1` for first-time WiFi configuration
 - Factory reset button in web UI (Bridge Info card)
+
+## Second printer (copy of every receipt)
+
+The tablet prints to the **main printer**; its status is what the tablet sees. Under **Printers → Second printer** you can add another network printer that gets a copy of every receipt, e.g. a Star at the counter and an Epson in the kitchen. Each printer can be either type:
+
+- **Star**: gets the tablet's bytes unchanged.
+- **Epson / ESC/POS**: gets them converted (same converter as generic mode, as a separate instance).
+
+The copy runs in its own task (`mirror_printer.c`) with its own connection and an 8 KB queue, so a slow or switched-off second printer never delays the tablet or the main printer. While the tablet is connected the connection stays open (Epson printers take seconds to accept a new one), and it closes 15 s after the tablet goes quiet so other devices can use the printer. If the second printer can't be reached or can't keep up, its copy is dropped and counted as failed. The tablet is not told about problems with the second printer; the Status card shows them (last copy, copied / failed counts, last error). A second printer found by scanning is remembered by MAC and found again if its IP changes.
 
 ## Workarounds
 
@@ -107,17 +117,16 @@ If WiFi is already configured, open `http://starbridge-xxxx.local/` (mDNS) or `h
 
 If no SSID is saved (first boot) or the setup button is held at boot, the ESP32 starts an open AP with SSID `StarBridge-Setup` (configurable) at `192.168.4.1`. Connect to it and navigate to `http://192.168.4.1/` to configure WiFi credentials.
 
-### Pages / Actions
+### Page layout
 
-- **Status** — printer reachability, last status reported to the tablet (cover open, paper empty, ...), Bluetooth/WiFi state; refreshes every 3 s
-- **Print test page** — sends a short plain-text receipt straight to the printer (no tablet needed). Note: raster-only printers may not print plain text
-- **Recent print jobs** — last 20 jobs with result (printed / not confirmed / printer error / printer offline); download the raw bytes the tablet sent for the last job (first 8 KB) for troubleshooting. A job ends 2 s after the last print data; the tablet's once-a-second status polls do not start or extend a job (they are counted as polls)
+- **Status** — one tile each for the tablet (Bluetooth), the main printer and the second printer: ready / can't reach it / needs attention, what the tablet is told (paper, cover...), and the second printer's last copy. Test print buttons for each printer. Refreshes every 3 s
+- **Printers** — main printer and optional second printer: type (Star or Epson/ESC/POS), IP and port. **Find printers on the network** scans for port 9100 and shows each printer with its brand (from the MAC address) and **Use as main** / **Use as second** buttons. Typing a different IP forgets the old printer's MAC
+- **Recent print jobs** — last 20 jobs with the main printer's result (printed / not confirmed / printer error / printer offline); download the raw bytes the tablet sent for the last job (first 8 KB) for troubleshooting. A job ends 2 s after the last print data; the tablet's once-a-second status polls do not start or extend a job (they are counted as status checks)
+- **WiFi network** (folded) — network name and password; saving a new network restarts the bridge
+- **Advanced** (folded) — model name reported to the tablet (Epson/ESC/POS main printer), always report paper present, minimum time between status checks, WiFi Star printer on port 9100 (beta)
+- **Firmware update**, **Password**, **Reset** (folded) — as before. The admin password (8-63 characters) is asked by the browser on every visit (any user name) and stored as a salted hash. Setup AP mode never asks for it: hold the setup button at power-on and use Reset if the password is forgotten
 
-- **Settings** — Configure printer MAC/IP/port and WiFi SSID/password (changing WiFi credentials reboots the bridge to apply them)
-- **Printer Type** — Star passthrough or generic ESC/POS translation; for generic mode, the model name reported to the tablet, paper-present reporting and the status-query rate limit
-- **Scan Network** — Scan the LAN for printers on port 9100; click a row to auto-fill printer fields
-- **Security** — set an admin password (8-63 characters). Once set, the browser asks for it on every visit (any user name). It is stored as a salted hash. Setup AP mode never asks for it: hold the setup button at power-on and use Reset Settings if the password is forgotten
-- **Reset Settings** — Erase all saved settings (WiFi, printer, admin password) and reboot
+The page is `main/index.html`, embedded in the firmware with `EMBED_TXTFILES`.
 
 ## License
 

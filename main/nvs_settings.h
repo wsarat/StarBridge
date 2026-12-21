@@ -37,6 +37,14 @@ typedef struct {
 
     /* Phase 2: also act as a WiFi Star printer on TCP port 9100 */
     bool     tcp_server_enabled;
+
+    /* Second printer: a copy of every receipt (mirror_printer.h) */
+    bool     mirror_enabled;
+    uint8_t  mirror_type;                         // 0=Star, 1=ESC/POS
+    char     mirror_ip[SETTINGS_PRINTER_IP_MAX];
+    uint16_t mirror_port;
+    uint8_t  mirror_mac[SETTINGS_MAC_LEN];        // 0 if unset
+    char     mirror_mac_str[SETTINGS_MAC_STR_LEN];
 } settings_t;
 
 void settings_init(void);
@@ -46,6 +54,8 @@ void settings_save(const settings_t *s);
 // background discovery instead of settings_save(), which writes every field
 // and would revert changes made in the web UI since the settings were loaded.
 void settings_save_printer_location(const char *ip, const uint8_t *mac);
+// Same for the second printer (its IP after it was found by MAC).
+void settings_save_mirror_location(const char *ip);
 void settings_reset(settings_t *s);
 
 /* Admin password for the web UI (stored as a salted hash). */

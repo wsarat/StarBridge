@@ -183,6 +183,21 @@ void settings_load(settings_t *s) {
     if (nvs_get_u8(s_handle, "tcp_server", &tcp) == ESP_OK) s->tcp_server_enabled = (tcp != 0);
     if (s->query_interval_ms == 0) s->query_interval_ms = 500;  // default 500ms
 
+    /* Second printer */
+    uint8_t u8 = 0;
+    if (nvs_get_u8(s_handle, "m_enabled", &u8) == ESP_OK) s->mirror_enabled = (u8 != 0);
+    if (nvs_get_u8(s_handle, "m_type", &u8) == ESP_OK) s->mirror_type = u8 ? 1 : 0;
+    len = sizeof(s->mirror_ip) - 1;
+    nvs_get_str(s_handle, "m_ip", s->mirror_ip, &len);
+    s->mirror_ip[sizeof(s->mirror_ip) - 1] = 0;
+    nvs_get_u16(s_handle, "m_port", &s->mirror_port);
+    if (s->mirror_port == 0) s->mirror_port = SETTINGS_DEFAULT_PORT;
+    len = SETTINGS_MAC_LEN;
+    nvs_get_blob(s_handle, "m_mac", s->mirror_mac, &len);
+    if (s->mirror_mac[0] || s->mirror_mac[1] || s->mirror_mac[2]) {
+        settings_mac_to_str(s->mirror_mac, s->mirror_mac_str, sizeof(s->mirror_mac_str));
+    }
+
     if (s->printer_mac_str[0]) {
         ESP_LOGI(TAG, "Loaded settings: mac=%s ip=%s:%d mode=%s model=\"%s\" paper=%s interval=%u ms",
                  s->printer_mac_str, s->printer_ip, s->printer_port,
@@ -203,6 +218,8 @@ void settings_save(const settings_t *s) {
 
     if (s->printer_mac[0] || s->printer_mac[1] || s->printer_mac[2]) {
         nvs_set_blob(s_handle, "printer_mac", s->printer_mac, SETTINGS_MAC_LEN);
+    } else {
+        nvs_erase_key(s_handle, "printer_mac");   // cleared in the web UI
     }
     nvs_set_str(s_handle, "printer_ip", s->printer_ip);
     nvs_set_u16(s_handle, "printer_port", s->printer_port);
@@ -221,6 +238,16 @@ void settings_save(const settings_t *s) {
     nvs_set_u8(s_handle, "paper_present", (uint8_t)s->paper_present);
     nvs_set_u32(s_handle, "query_interval_ms", s->query_interval_ms);
     nvs_set_u8(s_handle, "tcp_server", s->tcp_server_enabled ? 1 : 0);
+
+    nvs_set_u8(s_handle, "m_enabled", s->mirror_enabled ? 1 : 0);
+    nvs_set_u8(s_handle, "m_type", s->mirror_type);
+    nvs_set_str(s_handle, "m_ip", s->mirror_ip);
+    nvs_set_u16(s_handle, "m_port", s->mirror_port);
+    if (s->mirror_mac[0] || s->mirror_mac[1] || s->mirror_mac[2]) {
+        nvs_set_blob(s_handle, "m_mac", s->mirror_mac, SETTINGS_MAC_LEN);
+    } else {
+        nvs_erase_key(s_handle, "m_mac");
+    }
 
     nvs_commit(s_handle);
 
@@ -242,6 +269,13 @@ void settings_save_printer_location(const char *ip, const uint8_t *mac) {
              mac ? " (+mac)" : "");
 }
 
+void settings_save_mirror_location(const char *ip) {
+    if (!s_open || !ip) return;
+    nvs_set_str(s_handle, "m_ip", ip);
+    nvs_commit(s_handle);
+    ESP_LOGI(TAG, "Saved second printer location: ip=%s", ip);
+}
+
 void settings_reset(settings_t *s) {
     if (s_open) nvs_erase_all(s_handle);   // also clears the admin password
     if (s_open) nvs_commit(s_handle);
@@ -255,5 +289,6 @@ void settings_reset(settings_t *s) {
         s->bridge_mode = SETTINGS_BRIDGE_MODE_STARMICRONICS;  // default to Star mode
         s->paper_present = true;       // default: paper present (prevents hold-print stalls)
         s->query_interval_ms = 500;    // default: 500ms rate limit
+        s->mirror_port = SETTINGS_DEFAULT_PORT;
     }
 }

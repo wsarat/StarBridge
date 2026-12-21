@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StarBridge</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#f3f4f6;color:#1f2937;padding:16px;max-width:760px;margin:0 auto;line-height:1.4}
+h1{font-size:1.5rem}
+h2{font-size:1.1rem;margin-bottom:4px}
+h3{font-size:.95rem;margin:14px 0 8px}
+p.sub{color:#6b7280;font-size:.85rem;margin-bottom:16px}
+.card{background:#fff;border-radius:12px;padding:18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+.help{color:#6b7280;font-size:.85rem;margin-bottom:12px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:10px 0}
+.tile{border:1px solid #e5e7eb;border-left:6px solid #9ca3af;border-radius:10px;padding:10px 12px}
+.tile.ok{border-left-color:#10b981}.tile.bad{border-left-color:#ef4444}.tile.warn{border-left-color:#f59e0b}.tile.off{border-left-color:#d1d5db;color:#6b7280}
+.tile .t{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:#6b7280}
+.tile .s{font-size:1.05rem;font-weight:700;margin:2px 0}
+.tile .d{font-size:.8rem;color:#4b5563;word-break:break-word}
+.line{font-size:.8rem;color:#6b7280;margin-top:6px}
+.warnbox{background:#fef3c7;color:#92400e;border-radius:8px;padding:8px 10px;font-size:.82rem;margin-top:10px}
+label{font-size:.85rem;font-weight:600;display:block;margin-bottom:4px;color:#374151}
+input[type=text],input[type=number],input[type=password],select{width:100%;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;font-size:.95rem;margin-bottom:10px;background:#fff}
+input:focus,select:focus{outline:0;border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.15)}
+.row{display:flex;gap:10px}.row>div{flex:1}.row>div.port{flex:0 0 110px}
+.box{border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;margin-bottom:12px}
+.box h3{margin-top:0}
+.check{display:flex;align-items:flex-start;gap:8px;margin-bottom:10px;font-size:.92rem;font-weight:600}
+.check input{margin-top:3px;width:18px;height:18px}
+.note{font-size:.78rem;color:#6b7280;margin:-4px 0 10px}
+.btn{display:inline-block;padding:10px 18px;border-radius:8px;border:0;font-size:.9rem;font-weight:600;cursor:pointer}
+.btn-primary{background:#2563eb;color:#fff}.btn-primary:hover{background:#1d4ed8}
+.btn-secondary{background:#e5e7eb;color:#111827}.btn-secondary:hover{background:#d1d5db}
+.btn-warning{background:#f59e0b;color:#fff}
+.btn-small{padding:6px 10px;font-size:.8rem}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.status{font-size:.82rem;padding:8px 12px;border-radius:8px;margin-top:10px;display:none}
+.status.info{display:block;background:#dbeafe;color:#1e40af}
+.status.ok{display:block;background:#d1fae5;color:#065f46}
+.status.err{display:block;background:#fee2e2;color:#991b1b}
+#scanResults{border:1px solid #e5e7eb;border-radius:8px;margin-top:10px;display:none}
+.scan-item{padding:8px 12px;border-bottom:1px solid #f3f4f6;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.scan-item:last-child{border:0}
+.scan-item .ip{font-weight:700}
+.scan-item .mac{color:#6b7280;font-size:.78rem;font-family:monospace}
+.brand{font-size:.75rem;background:#eef2ff;color:#3730a3;border-radius:99px;padding:1px 8px;margin-left:6px}
+details.card>summary{cursor:pointer;font-weight:700;font-size:1.05rem;list-style:none}
+details.card>summary::before{content:'\25B8  ';color:#9ca3af}
+details.card[open]>summary::before{content:'\25BE  '}
+details.card[open]>summary{margin-bottom:12px}
+table{width:100%;border-collapse:collapse;font-size:.8rem}
+th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #f3f4f6;vertical-align:top}
+th{color:#6b7280;font-weight:600}
+.r-ok{color:#065f46}.r-bad{color:#991b1b}.r-warn{color:#92400e}
+.muted{color:#6b7280;font-size:.8rem}
+</style>
+</head>
+<body>
+<h1>StarBridge</h1>
+<p class="sub" id="sub">Bluetooth-to-WiFi receipt printer bridge</p>
+
+<div class="card">
+<h2>Status</h2>
+<div class="tiles" id="tiles"><div class="tile"><div class="t">Loading...</div></div></div>
+<div class="line" id="netline"></div>
+<div id="secwarn"></div>
+<div class="btns">
+<button class="btn btn-secondary" id="testMain" onclick="testPrint('main')">Test print: main printer</button>
+<button class="btn btn-secondary" id="testSecond" onclick="testPrint('second')" style="display:none">Test print: second printer</button>
+</div>
+<div id="testStatus" class="status"></div>
+</div>
+
+<div class="card">
+<h2>Printers</h2>
+<p class="help">The tablet prints to the <b>main printer</b>. Turn on a <b>second printer</b> to print a copy of every receipt there too (for example one at the counter, one in the kitchen).</p>
+
+<div class="box">
+<h3>Main printer</h3>
+<label for="mode">What kind of printer is it?</label>
+<select id="mode">
+<option value="0">Star (TSP100, TSP143, TSP654...)</option>
+<option value="1">Epson or other ESC/POS (TM-m30, TM-T88, Xprinter...)</option>
+</select>
+<div class="row">
+<div><label for="ip">IP address</label><input type="text" id="ip" placeholder="e.g. 192.168.1.50" oninput="ipEdited('')"></div>
+<div class="port"><label for="port">Port</label><input type="number" id="port" placeholder="9100"></div>
+</div>
+<input type="hidden" id="mac">
+<p class="note" id="macNote"></p>
+<p class="note">The tablet waits for this printer and shows its status (paper out, cover open, offline).</p>
+</div>
+
+<div class="box">
+<h3>Second printer <span class="muted">(optional)</span></h3>
+<label class="check"><input type="checkbox" id="m_en" onchange="mirrorToggled()"> Also print every receipt on a second printer</label>
+<div id="mOpts">
+<label for="m_type">What kind of printer is it?</label>
+<select id="m_type">
+<option value="0">Star (TSP100, TSP143, TSP654...)</option>
+<option value="1">Epson or other ESC/POS (TM-m30, TM-T88, Xprinter...)</option>
+</select>
+<div class="row">
+<div><label for="m_ip">IP address</label><input type="text" id="m_ip" placeholder="e.g. 192.168.1.51" oninput="ipEdited('m_')"></div>
+<div class="port"><label for="m_port">Port</label><input type="number" id="m_port" placeholder="9100"></div>
+</div>
+<input type="hidden" id="m_mac">
+<p class="note" id="m_macNote"></p>
+<p class="note">The tablet only knows about the main printer. If the second printer is off or out of paper, the receipt still prints on the main printer and the problem shows on this page.</p>
+</div>
+</div>
+
+<div class="btns">
+<button class="btn btn-primary" onclick="saveSettings('printerStatus')">Save printers</button>
+<button class="btn btn-secondary" id="scanBtn" onclick="startScan()">Find printers on the network</button>
+</div>
+<div id="scanResults"></div>
+<div id="printerStatus" class="status"></div>
+</div>
+
+<div class="card">
+<h2>Recent print jobs</h2>
+<div id="jobs" class="muted">Loading...</div>
+<p class="muted" id="jobFoot" style="margin-top:8px"></p>
+</div>
+
+<details class="card">
+<summary>WiFi network</summary>
+<p class="help">The network the bridge and the printers are on. Saving a new network restarts the bridge.</p>
+<label for="ssid">Network name (SSID)</label>
+<input type="text" id="ssid" placeholder="Leave blank to keep the current network">
+<label for="pass">Password</label>
+<input type="password" id="pass" placeholder="Leave blank to keep the current password">
+<div class="btns"><button class="btn btn-primary" onclick="saveSettings('wifiStatus')">Save WiFi</button></div>
+<div id="wifiStatus" class="status"></div>
+</details>
+
+<details class="card">
+<summary>Advanced</summary>
+<p class="help">Only needed for special cases. The defaults work for DoorDash.</p>
+<label for="model">Printer model reported to the tablet <span class="muted">(Epson/ESC/POS main printer only)</span></label>
+<input type="text" id="model" maxlength="31" placeholder="XP-58">
+<label class="check"><input type="checkbox" id="paper"> Always report "paper present" to the tablet</label>
+<p class="note">Keeps the tablet printing when the printer's paper sensor isn't read correctly.</p>
+<label for="interval">Minimum time between printer status checks (ms)</label>
+<input type="number" id="interval" min="100" max="60000" placeholder="500">
+<label class="check"><input type="checkbox" id="tcpsrv"> Also act as a WiFi Star printer on port 9100 (beta)</label>
+<p class="note">For apps that print to a Star printer over WiFi: enter the bridge's IP address in the app. Changing this restarts the bridge.</p>
+<div class="btns"><button class="btn btn-primary" onclick="saveSettings('advStatus')">Save</button></div>
+<div id="advStatus" class="status"></div>
+</details>
+
+<details class="card">
+<summary>Firmware update</summary>
+<p class="muted" id="fwInfo" style="margin-bottom:10px"></p>
+<input type="file" id="fwFile" accept=".bin" style="margin-bottom:10px">
+<div class="btns"><button class="btn btn-primary" id="fwBtn" onclick="uploadFw()">Upload and install</button></div>
+<div id="fwStatus" class="status"></div>
+<p class="note" style="margin-top:10px">Use build/star_tsp_bridge.bin. If the new firmware doesn't start properly, the bridge goes back to the current one by itself.</p>
+</details>
+
+<details class="card">
+<summary>Password</summary>
+<p class="muted" id="pwState" style="margin-bottom:10px"></p>
+<label for="newpw">New admin password <span class="muted">(8-63 characters)</span></label>
+<input type="password" id="newpw" autocomplete="new-password">
+<label for="newpw2">Repeat password</label>
+<input type="password" id="newpw2" autocomplete="new-password">
+<div class="btns">
+<button class="btn btn-primary" onclick="setPassword(false)">Set password</button>
+<button class="btn btn-secondary" id="rmPw" onclick="setPassword(true)">Remove password</button>
+</div>
+<div id="pwStatus" class="status"></div>
+<p class="note" style="margin-top:10px">Forgot it? Hold the bridge's button while plugging it in to start setup mode (no password there), then use Reset below.</p>
+</details>
+
+<details class="card">
+<summary>Reset</summary>
+<p class="help">Erases WiFi, printers and password, then restarts in setup mode (network "StarBridge-Setup", page http://192.168.4.1).</p>
+<button class="btn btn-warning" onclick="if(confirm('Erase all settings and restart?'))resetSettings()">Erase all settings</button>
+</details>
+
+<script>
+const $=id=>document.getElementById(id);
+async function api(url,opts){try{const r=await fetch(url,opts);return await r.json()}catch(e){return{error:e.message}}}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function ago(s){if(s<60)return s+' s';if(s<3600)return Math.floor(s/60)+' min';return Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min'}
+function show(id,c,t){const s=$(id);s.className='status '+c;s.textContent=t;s.style.display=''}
+const TYPE=['Star','Epson / ESC/POS'];
+
+/* Printer brand from the MAC address (first 3 bytes). */
+const OUI={'00:11:62':'Star','A4:D7:3C':'Epson','00:26:AB':'Epson','64:EB:8C':'Epson','9C:AE:D3':'Epson','AC:18:26':'Epson','B0:E8:92':'Epson','38:1A:52':'Epson','44:D2:44':'Epson','E0:BB:9E':'Epson','F8:D0:27':'Epson','00:00:48':'Epson','A4:EE:57':'Epson','88:12:AC':'Epson','50:57:9C':'Epson','DC:CD:2F':'Epson','00:1B:A9':'Brother'};
+function brand(mac){return mac?OUI[mac.slice(0,8).toUpperCase()]||'':''}
+
+function macNote(p){const m=$(p+'mac').value;
+$(p+'macNote').textContent=m&&m!=='-'?'MAC '+m+(brand(m)?' ('+brand(m)+')':'')+': if the printer gets a new IP address, the bridge finds it again.':'';}
+function ipEdited(p){$(p+'mac').value='-';macNote(p)}   // typed a new IP: forget the old printer's MAC
+function mirrorToggled(){$('mOpts').style.display=$('m_en').checked?'':'none'}
+
+async function loadSettings(){
+const d=await api('/api/settings');if(d.error)return;
+$('mode').value=String(d.bridge_mode||0);
+$('ip').value=d.printer_ip||'';$('port').value=d.printer_port||9100;$('mac').value=d.printer_mac||'';
+$('m_en').checked=!!d.mirror_enabled;$('m_type').value=String(d.mirror_type||0);
+$('m_ip').value=d.mirror_ip||'';$('m_port').value=d.mirror_port||9100;$('m_mac').value=d.mirror_mac||'';
+$('ssid').value=d.wifi_ssid||'';$('pass').value='';
+$('model').value=d.printer_model||'';$('paper').checked=!!d.paper_present;
+$('interval').value=d.query_interval_ms||500;$('tcpsrv').checked=!!d.tcp_server;
+macNote('');macNote('m_');mirrorToggled();
+}
+
+async function saveSettings(statusId){
+if($('m_en').checked&&!$('m_ip').value.trim()){show(statusId,'err','Enter the second printer\'s IP address, or use "Find printers on the network".');return}
+show(statusId,'info','Saving...');
+const v=id=>$(id).value.trim();
+const body=JSON.stringify({
+printer_ip:v('ip'),printer_port:parseInt(v('port'))||9100,printer_mac:v('mac'),
+bridge_mode:parseInt(v('mode'))||0,
+mirror_enabled:$('m_en').checked,mirror_type:parseInt(v('m_type'))||0,
+mirror_ip:v('m_ip'),mirror_port:parseInt(v('m_port'))||9100,mirror_mac:v('m_mac'),
+wifi_ssid:v('ssid'),wifi_pass:$('pass').value,
+printer_model:v('model'),paper_present:$('paper').checked,
+query_interval_ms:parseInt(v('interval'))||500,tcp_server:$('tcpsrv').checked});
+const d=await api('/api/settings',{method:'PUT',body});
+if(d.status==='ok'){show(statusId,'ok',d.reboot?'Saved. The bridge is restarting to apply this - reload the page in 20 seconds.':'Saved.');
+if(!d.reboot){setTimeout(()=>$(statusId).style.display='none',4000);loadSettings();loadStatus()}}
+else show(statusId,'err','Could not save: '+(d.error||'unknown error'));
+}
+
+function usePrinter(p,r){
+$(p+'ip').value=r.ip;$(p+'port').value=r.port;$(p+'mac').value=r.mac&&r.mac!=='xx:xx:xx:xx:xx:xx'?r.mac:'-';
+const b=brand(r.mac);if(b==='Star')$(p==='m_'?'m_type':'mode').value='0';else if(b)$(p==='m_'?'m_type':'mode').value='1';
+if(p==='m_'){$('m_en').checked=true;mirrorToggled()}
+macNote(p);show('printerStatus','info','Filled in '+r.ip+' as the '+(p?'second':'main')+' printer. Check the printer type, then press "Save printers".');
+}
+
+async function startScan(){
+const btn=$('scanBtn'),sr=$('scanResults');
+btn.disabled=true;show('printerStatus','info','Looking for printers (port 9100) on the network...');
+await api('/api/scan',{method:'POST'});
+const poll=setInterval(async()=>{
+const d=await api('/api/scan');
+sr.style.display='block';sr.innerHTML='';
+if(!d.results||!d.results.length){sr.innerHTML='<div class="scan-item muted">'+(d.scanning?'Searching...':'No printers found')+'</div>'}
+else d.results.forEach(r=>{
+const div=document.createElement('div');div.className='scan-item';
+const b=brand(r.mac),mac=r.mac&&r.mac!=='xx:xx:xx:xx:xx:xx'?r.mac:'MAC unknown';
+const cur=r.ip===$('ip').value?' <span class="brand">main</span>':(r.ip===$('m_ip').value&&$('m_en').checked?' <span class="brand">second</span>':'');
+div.innerHTML='<span><span class="ip">'+esc(r.ip)+'</span>'+(b?'<span class="brand">'+b+'</span>':'')+cur+'<br><span class="mac">'+esc(mac)+'</span></span>';
+const bs=document.createElement('span');
+const b1=document.createElement('button');b1.className='btn btn-secondary btn-small';b1.textContent='Use as main';b1.onclick=()=>usePrinter('',r);
+const b2=document.createElement('button');b2.className='btn btn-secondary btn-small';b2.textContent='Use as second';b2.style.marginLeft='6px';b2.onclick=()=>usePrinter('m_',r);
+bs.appendChild(b1);bs.appendChild(b2);div.appendChild(bs);sr.appendChild(div)});
+if(!d.scanning){clearInterval(poll);btn.disabled=false;const n=d.results?d.results.length:0;
+show('printerStatus',n?'ok':'info',n+' printer'+(n!==1?'s':'')+' found. Pick "Use as main" or "Use as second", then press "Save printers".')}
+},800)}
+
+function tile(t,cls,s,d){return '<div class="tile '+cls+'"><div class="t">'+t+'</div><div class="s">'+s+'</div><div class="d">'+d+'</div></div>'}
+
+async function loadStatus(){
+const d=await api('/api/status');if(d.error)return;
+$('sub').textContent=d.hostname+' \u00b7 firmware '+d.firmware;
+const p=d.printer,w=d.wifi,b=d.bt,ls=d.last_status,m=d.mirror;
+let t='';
+t+=tile('Tablet (Bluetooth)',b.connected?'ok':(b.ready?'warn':'bad'),
+ b.connected?'Connected':(b.ready?'Waiting for tablet':'Starting...'),
+ b.connected?esc(b.client):'On the tablet, pair with <b>'+esc(b.name)+'</b>');
+let pd=esc(p.ip||'no IP set')+':'+p.port+' \u00b7 '+TYPE[p.mode]||'';
+if(ls)pd+='<br>Tablet sees: '+esc(ls.text);
+t+=tile('Main printer',!p.ip?'bad':(p.available?(ls&&ls.error?'warn':'ok'):'bad'),
+ !p.ip?'Not set up':(p.available?(ls&&ls.error?'Needs attention':'Ready'):'Can\'t reach it'),pd);
+if(!m.enabled)t+=tile('Second printer','off','Off','Turn on in Printers below to print a copy of every receipt.');
+else{let md=esc(m.ip||'no IP set')+':'+m.port+' \u00b7 '+TYPE[m.type];
+ if(m.last_job_age_s)md+='<br>Last copy '+ago(m.last_job_age_s)+' ago: '+(m.last_job_ok?'printed':'<b>failed</b>');
+ md+='<br>'+m.jobs_ok+' copied'+(m.jobs_failed?', '+m.jobs_failed+' failed':'');
+ if(m.last_error)md+='<br><span class="r-bad">'+esc(m.last_error)+'</span>';
+ t+=tile('Second printer',m.available?(m.last_job_age_s&&!m.last_job_ok?'warn':'ok'):'bad',m.available?'Ready':'Can\'t reach it',md)}
+$('tiles').innerHTML=t;
+$('netline').textContent=(d.setup_mode?'Setup mode (access point)':(w.connected?'WiFi '+w.ssid+' \u00b7 '+w.ip+' \u00b7 signal '+w.rssi+' dBm':'WiFi not connected'))+
+ ' \u00b7 up '+ago(d.uptime_s)+' \u00b7 free memory '+Math.round(d.free_heap/1024)+' KB'+
+ (d.tcp_server.enabled?' \u00b7 WiFi Star printer '+(d.tcp_server.running?'on port '+d.tcp_server.port:'not running'):'');
+$('secwarn').innerHTML=!d.password_set&&!d.setup_mode?'<div class="warnbox">No admin password: anyone on this WiFi can change these settings. Set one under "Password".</div>':'';
+$('testSecond').style.display=m.enabled?'':'none';
+$('pwState').textContent=d.password_set?'A password is set. The browser asks for it when you open this page (any user name).':'No password is set.';
+$('rmPw').style.display=d.password_set?'':'none';
+$('fwInfo').textContent=d.ota.supported?'Running '+d.firmware+' (slot '+d.ota.running+(d.ota.pending_verify?', new - confirming...':'')+')':'Updates over WiFi need the OTA partition table: flash once over USB.';
+$('fwBtn').disabled=!d.ota.supported;
+}
+
+async function loadJobs(){
+const d=await api('/api/jobs');if(d.error)return;
+const el=$('jobs');
+if(!d.jobs.length)el.innerHTML='No print jobs since the bridge started.';
+else{const now=Date.now();
+const cls=r=>r==='printed'?'r-ok':(r.indexOf('sent')===0||r==='not confirmed'?'r-warn':'r-bad');
+el.innerHTML='<table><tr><th>Time</th><th>From</th><th>Size</th><th>Main printer</th></tr>'+
+d.jobs.map(j=>{const t=new Date(now-(d.uptime_s-j.start_s)*1000);
+return '<tr><td>'+t.toLocaleTimeString()+'</td><td>'+esc(j.source)+' '+esc(j.client)+'</td><td>'+(j.rx/1024).toFixed(1)+' KB</td>'+
+'<td class="'+cls(j.result)+'">'+esc(j.result)+(j.status!=='-'&&j.status!=='ok'?' \u00b7 '+esc(j.status):'')+'</td></tr>'}).join('')+'</table>'}
+$('jobFoot').innerHTML=d.total_jobs+' jobs, '+d.polls+' status checks since start'+
+(d.capture_bytes?' \u00b7 <a href="/api/capture">download the last job\'s raw data</a> ('+(d.capture_bytes/1024).toFixed(1)+' KB, for troubleshooting)':'');
+}
+
+async function testPrint(which){
+const btn=$(which==='second'?'testSecond':'testMain');btn.disabled=true;
+show('testStatus','info','Sending a test page...');
+const d=await api('/api/test_print'+(which==='second'?'?printer=second':''),{method:'POST'});
+btn.disabled=false;
+if(d.status==='ok')show('testStatus','ok',which==='second'?'Test page sent to the second printer.':'Test page sent to the main printer. (Star TSP100 printers can only print images, so their test page may come out blank.)');
+else show('testStatus','err','Test print failed: '+(d.error||'unknown error'));
+setTimeout(()=>$('testStatus').style.display='none',8000)}
+
+function uploadFw(){
+const f=$('fwFile').files[0],btn=$('fwBtn');
+if(!f)return show('fwStatus','err','Choose a .bin file first.');
+if(!confirm('Install '+f.name+' ('+Math.round(f.size/1024)+' KB)? The bridge will restart.'))return;
+btn.disabled=true;const x=new XMLHttpRequest();x.open('POST','/api/ota');
+x.upload.onprogress=e=>{if(e.lengthComputable)show('fwStatus','info','Uploading... '+Math.round(e.loaded*100/e.total)+'%')};
+x.onload=()=>{let d={};try{d=JSON.parse(x.responseText)}catch(e){}
+if(d.status==='ok'){show('fwStatus','ok','Installed. Restarting - this page reloads in 20 s.');setTimeout(()=>location.reload(),20000)}
+else{btn.disabled=false;show('fwStatus','err','Update failed: '+(d.error||('HTTP '+x.status)))}};
+x.onerror=()=>{btn.disabled=false;show('fwStatus','err','Upload failed (connection lost).')};
+show('fwStatus','info','Uploading... 0%');x.send(f)}
+
+async function setPassword(remove){
+const a=$('newpw'),b=$('newpw2');
+if(remove){if(!confirm('Remove the admin password?'))return}
+else{if(a.value.length<8)return show('pwStatus','err','The password must be at least 8 characters.');
+if(a.value!==b.value)return show('pwStatus','err','The passwords do not match.')}
+const d=await api('/api/password',{method:'POST',body:JSON.stringify({password:remove?'':a.value})});
+a.value='';b.value='';
+if(d.status==='ok'){show('pwStatus','ok',remove?'Password removed.':'Password set. Reload the page and sign in with it (any user name).');loadStatus()}
+else show('pwStatus','err','Error: '+(d.error||'unknown'))}
+
+async function resetSettings(){const d=await api('/api/reset',{method:'POST'});alert(d.reboot?'Erased. The bridge is restarting in setup mode.':'Error: '+(d.error||'unknown'))}
+
+loadSettings();loadStatus();loadJobs();
+setInterval(()=>{loadStatus();loadJobs()},3000);
+</script>
+</body>
+</html>

@@ -285,6 +285,10 @@ static int tcp_connect_to(const char *ip, uint16_t port) {
     return fd;
 }
 
+int net_tcp_connect(const char *ip, uint16_t port) {
+    return tcp_connect_to(ip, port);
+}
+
 // ── Main connect (uses settings) ───────────────────────────────────
 
 static bool ip_on_current_subnet(const char *ip_str, uint32_t base, uint32_t netmask) {

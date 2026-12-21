@@ -22,6 +22,10 @@ bool wifi_is_connected(void);    // STA has an IP
 bool wifi_is_connecting(void);   // STA still trying (first WIFI_MAX_RETRY attempts)
 esp_netif_t *wifi_get_sta_netif(void);
 
+// Open a TCP connection with a bounded connect time (3 s) and 5 s send /
+// receive timeouts.  Returns the socket or -1.
+int net_tcp_connect(const char *ip, uint16_t port);
+
 /* ── Network printer: on-demand connect, query, and close ───────────── */
 // Recursive lock around the shared print-session socket.  All
 // network_printer_* session calls take it internally; hold it yourself only

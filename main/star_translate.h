@@ -128,6 +128,22 @@ void star_translate_flush(void);
 // Forget raster state (new client connection).
 void star_translate_reset(void);
 
+/* ─── Stream converter (second printer) ─────────────────────────────
+
+   Converts the tablet's raw Star byte stream to ESC/POS independently of
+   the main parser: raster/cuts as above, Star-only commands (status, checked
+   block, model info) dropped, other bytes passed through.  Commands split
+   across feeds are handled.  Output goes to the function given at creation.
+   Not thread-safe: use an instance from one task.
+*/
+typedef struct escpos_conv escpos_conv_t;
+
+escpos_conv_t *escpos_conv_new(star_forward_fn out);   // NULL if out of memory
+void escpos_conv_free(escpos_conv_t *c);
+void escpos_conv_reset(escpos_conv_t *c);              // forget state (new job)
+void escpos_conv_feed(escpos_conv_t *c, const uint8_t *data, uint16_t len);
+void escpos_conv_flush(escpos_conv_t *c);              // print collected raster lines
+
 /* ─── ASB synthesis helpers (used internally by the translator) ──────
 
    These functions are exported for testing / diagnostics.  They are also

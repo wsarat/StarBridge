@@ -28,6 +28,7 @@
 #include "mbedtls/base64.h"
 #include "esp_ota_ops.h"
 #include "tcp_server.h"
+#include "mirror_printer.h"
 
 static const char *TAG = "httpd";
 
@@ -176,13 +177,15 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
     // Re-read NVS: wifi_client updates the printer IP/MAC when it
     // rediscovers the printer, so the boot-time copy may be stale.
     load_settings();
-    char buf[512];
+    char buf[1024];
     char esc_ssid[72] = "";
     char esc_model[72] = "";
     char esc_ip[96] = "";
+    char esc_mip[96] = "";
     json_esc(s_current_settings.wifi_ssid, esc_ssid, sizeof(esc_ssid));
     json_esc(s_current_settings.printer_model, esc_model, sizeof(esc_model));
     json_esc(s_current_settings.printer_ip, esc_ip, sizeof(esc_ip));
+    json_esc(s_current_settings.mirror_ip, esc_mip, sizeof(esc_mip));
     int n = snprintf(buf, sizeof(buf),
         "{"
         "\"printer_mac\":\"%s\","
@@ -193,7 +196,12 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         "\"printer_model\":\"%s\","
         "\"paper_present\":%s,"
         "\"query_interval_ms\":%u,"
-        "\"tcp_server\":%s"
+        "\"tcp_server\":%s,"
+        "\"mirror_enabled\":%s,"
+        "\"mirror_type\":%u,"
+        "\"mirror_ip\":\"%s\","
+        "\"mirror_port\":%u,"
+        "\"mirror_mac\":\"%s\""
         "}\n",
         s_current_settings.printer_mac_str,
         esc_ip,
@@ -203,7 +211,12 @@ static esp_err_t api_settings_get_handler(httpd_req_t *req) {
         esc_model,
         s_current_settings.paper_present ? "true" : "false",
         (unsigned int)s_current_settings.query_interval_ms,
-        s_current_settings.tcp_server_enabled ? "true" : "false");
+        s_current_settings.tcp_server_enabled ? "true" : "false",
+        s_current_settings.mirror_enabled ? "true" : "false",
+        (unsigned)s_current_settings.mirror_type,
+        esc_mip,
+        (unsigned)s_current_settings.mirror_port,
+        s_current_settings.mirror_mac_str);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, n);
     return ESP_OK;
@@ -342,10 +355,14 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
     long num;
     bool flag;
 
-    // Empty strings mean "keep current" for MAC, IP, SSID and password.
+    // Empty strings mean "keep current" for MAC, IP, SSID and password;
+    // a MAC of "-" clears it (the user typed a different printer's IP).
     n = json_get_str(content, "printer_mac", str, sizeof(str));
     if (n == JSON_INVALID) return json_error(req, "invalid printer_mac");
-    if (n > 0) {
+    if (n == 1 && str[0] == '-') {
+        memset(new.printer_mac, 0, sizeof(new.printer_mac));
+        new.printer_mac_str[0] = 0;
+    } else if (n > 0) {
         if (!settings_str_to_mac(str, new.printer_mac)) return json_error(req, "invalid printer_mac");
         settings_mac_to_str(new.printer_mac, new.printer_mac_str, sizeof(new.printer_mac_str));
     }
@@ -393,6 +410,37 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         new.query_interval_ms = (uint32_t)num;
     }
 
+    /* Second printer */
+    if (json_get_bool(content, "mirror_enabled", &flag)) new.mirror_enabled = flag;
+    if (json_get_int(content, "mirror_type", &num)) {
+        if (num < 0 || num > 1) return json_error(req, "invalid mirror_type");
+        new.mirror_type = (uint8_t)num;
+    }
+    n = json_get_str(content, "mirror_ip", str, sizeof(str));
+    if (n == JSON_INVALID) return json_error(req, "invalid second printer IP");
+    if (n > 0) {
+        struct in_addr a;
+        if (inet_pton(AF_INET, str, &a) != 1) return json_error(req, "invalid second printer IP");
+        strncpy(new.mirror_ip, str, sizeof(new.mirror_ip) - 1);
+        new.mirror_ip[sizeof(new.mirror_ip) - 1] = 0;
+    }
+    if (json_get_int(content, "mirror_port", &num)) {
+        if (num < 1 || num > 65535) return json_error(req, "invalid second printer port");
+        new.mirror_port = (uint16_t)num;
+    }
+    n = json_get_str(content, "mirror_mac", str, sizeof(str));
+    if (n == JSON_INVALID) return json_error(req, "invalid second printer MAC");
+    if (n == 1 && str[0] == '-') {
+        memset(new.mirror_mac, 0, sizeof(new.mirror_mac));
+        new.mirror_mac_str[0] = 0;
+    } else if (n > 0) {
+        if (!settings_str_to_mac(str, new.mirror_mac)) return json_error(req, "invalid second printer MAC");
+        settings_mac_to_str(new.mirror_mac, new.mirror_mac_str, sizeof(new.mirror_mac_str));
+    }
+    if (new.mirror_enabled && !new.mirror_ip[0]) {
+        return json_error(req, "enter the second printer's IP address");
+    }
+
     settings_save(&new);
     s_current_settings = new;
 
@@ -403,6 +451,8 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
         new.printer_model[0] ? new.printer_model : STAR_DEFAULT_PRINTER_MODEL);
     star_bridge_set_paper_present(new.paper_present);
     star_bridge_set_query_interval_ms(new.query_interval_ms);
+    mirror_configure(new.mirror_enabled, new.mirror_type, new.mirror_ip,
+                     new.mirror_port, new.mirror_mac);
 
     ESP_LOGI(TAG, "Settings updated: mac=%s ip=%s:%d mode=%s model=\"%s\" paper=%s interval=%u ms",
              new.printer_mac_str, new.printer_ip, new.printer_port,
@@ -442,7 +492,7 @@ static esp_err_t api_settings_put_handler(httpd_req_t *req) {
 static esp_err_t api_status_get_handler(httpd_req_t *req) {
     REQUIRE_AUTH(req);
     load_settings();
-    char buf[1024];
+    char buf[1600];
     size_t pos = 0;
 #define OUT(...) do { int n_ = snprintf(buf + pos, sizeof(buf) - pos, __VA_ARGS__); \
                       if (n_ > 0) pos += ((size_t)n_ < sizeof(buf) - pos) ? (size_t)n_ : sizeof(buf) - pos - 1; } while (0)
@@ -494,6 +544,19 @@ static esp_err_t api_status_get_handler(httpd_req_t *req) {
         bt_get_printer_name(), bt_spp_is_ready() ? "true" : "false",
         bt_spp_is_connected() ? "true" : "false", client);
 
+    // Second printer
+    mirror_status_t ms;
+    mirror_get_status(&ms);
+    char esc_err[96];
+    json_esc(ms.last_error, esc_err, sizeof(esc_err));
+    OUT("\"mirror\":{\"enabled\":%s,\"type\":%u,\"ip\":\"%s\",\"port\":%u,"
+        "\"connected\":%s,\"available\":%s,\"jobs_ok\":%u,\"jobs_failed\":%u,"
+        "\"last_job_age_s\":%u,\"last_job_ok\":%s,\"last_error\":\"%s\"},",
+        ms.enabled ? "true" : "false", (unsigned)ms.type, ms.ip, (unsigned)ms.port,
+        ms.connected ? "true" : "false", ms.available ? "true" : "false",
+        (unsigned)ms.jobs_ok, (unsigned)ms.jobs_failed, (unsigned)ms.last_job_age_s,
+        ms.last_job_ok ? "true" : "false", esc_err);
+
     // Phase 2 server
     OUT("\"tcp_server\":{\"enabled\":%s,\"running\":%s,\"port\":%d,\"client\":\"%s\"},",
         s_current_settings.tcp_server_enabled ? "true" : "false",
@@ -520,6 +583,16 @@ static esp_err_t api_status_get_handler(httpd_req_t *req) {
 
 static esp_err_t api_test_print_post_handler(httpd_req_t *req) {
     REQUIRE_AUTH(req);
+    char query[32], which[16];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "printer", which, sizeof(which)) == ESP_OK &&
+        strcmp(which, "second") == 0) {
+        if (!mirror_test_print()) return json_error(req, "the second printer is off or busy");
+        const char *ok = "{\"status\":\"ok\"}\n";
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, ok, strlen(ok));
+        return ESP_OK;
+    }
     int rc = network_printer_test_print();
     if (rc == -1) return json_error(req, "printer offline");
     if (rc != 0) return json_error(req, "sending to the printer failed");
@@ -695,362 +768,15 @@ static esp_err_t api_scan_get_handler(httpd_req_t *req) {
 }
 
 // ─── HTML page ──────────────────────────────────────────────────────
+// main/index.html, embedded by CMake (EMBED_TXTFILES adds a trailing NUL).
 
-static const char s_index_html[] =
-"<!DOCTYPE html>"
-"<html lang='en'>"
-"<head>"
-"<meta charset='UTF-8'>"
-"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>Star TSP Bridge</title>"
-"<style>"
-"*{box-sizing:border-box;margin:0;padding:0}"
-"body{font-family:-apple-system,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#f5f5f5;color:#333;padding:20px;max-width:680px;margin:0 auto}"
-"h1{font-size:1.4rem;margin-bottom:4px;color:#1a1a1a}"
-"p.sub{color:#666;font-size:.85rem;margin-bottom:20px}"
-".card{background:#fff;border-radius:10px;padding:20px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.12)}"
-"label{font-size:.85rem;font-weight:600;display:block;margin-bottom:4px;color:#444}"
-"input[type=text],input[type=number],input[type=password]{width:100%;padding:10px 12px;border:1px solid #ccc;border-radius:6px;font-size:.95rem;margin-bottom:12px}"
-"input:focus{outline:0;border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.15)}"
-".btn{display:inline-block;padding:10px 20px;border-radius:6px;border:0;font-size:.9rem;font-weight:600;cursor:pointer;text-decoration:none}"
-".btn-primary{background:#2563eb;color:#fff}"
-".btn-primary:hover{background:#1d4ed8}"
-".btn-secondary{background:#e5e7eb;color:#333}"
-".btn-secondary:hover{background:#d1d5db}"
-".btn:disabled{opacity:.5;cursor:not-allowed}"
-".btn-group{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}"
-".status{font-size:.8rem;padding:8px 12px;border-radius:6px;margin-top:12px;display:none}"
-".status.info{display:block;background:#dbeafe;color:#1e40af}"
-".status.ok{display:block;background:#d1fae5;color:#065f46}"
-".status.err{display:block;background:#fee2e2;color:#991b1b}"
-".scan-item{padding:8px 12px;border-bottom:1px solid #f0f0f0;cursor:pointer;display:flex;justify-content:space-between;align-items:center}"
-".scan-item:hover{background:#f0f4fe}"
-".scan-item:last-child{border:0}"
-".scan-item .ip{font-weight:600;font-size:.9rem}"
-".scan-item .mac{color:#666;font-size:.78rem;font-family:monospace}"
-".scan-item .port{color:#999;font-size:.78rem}"
-".scan-item .selected{color:#2563eb;font-weight:700}"
-"#scanResults{max-height:280px;overflow-y:auto;border:1px solid #e5e7eb;border-radius:6px;margin-bottom:12px;display:none}"
-".restart-note{font-size:.75rem;color:#888;margin-top:8px}"
-".btn-warning{background:#f59e0b;color:#fff}"
-".btn-warning:hover{background:#d97706}"
-"select{width:100%;padding:10px 12px;border:1px solid #ccc;border-radius:6px;font-size:.95rem;margin-bottom:12px;background:#fff}"
-".check{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:.9rem}"
-"h2{font-size:1.05rem;margin-bottom:12px}"
-".kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;font-size:.88rem}"
-".kv dt{color:#666}.kv dd{margin:0}"
-".dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#9ca3af}"
-".dot.ok{background:#10b981}.dot.bad{background:#ef4444}.dot.warn{background:#f59e0b}"
-"table{width:100%;border-collapse:collapse;font-size:.8rem}"
-"th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #f0f0f0;vertical-align:top}"
-"th{color:#666;font-weight:600}"
-".r-ok{color:#065f46}.r-bad{color:#991b1b}.r-warn{color:#92400e}"
-".muted{color:#888;font-size:.8rem}"
-"</style>"
-"</head>"
-"<body>"
-"<h1>Star TSP Bridge</h1>"
-"<p class='sub' id='sub'>ESP32 BT-to-WiFi Printer Bridge</p>"
-
-"<div class='card'>"
-"<h2>Status</h2>"
-"<dl class='kv' id='status'><dt>Loading...</dt><dd></dd></dl>"
-"<div class='btn-group'>"
-"<button class='btn btn-primary' id='testBtn' onclick='testPrint()'>Print test page</button>"
-"</div>"
-"<div id='testStatus' class='status'></div>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Recent print jobs</h2>"
-"<div id='jobs' class='muted'>Loading...</div>"
-"<p class='muted' id='jobFoot' style='margin-top:8px'></p>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Printer Settings</h2>"
-"<label for='mac'>Printer MAC</label>"
-"<input type='text' id='mac' placeholder='00:11:62:XX:XX:XX'>"
-"<label for='ip'>Cached IP <span style='font-weight:400;color:#888'>(auto-updated)</span></label>"
-"<input type='text' id='ip' placeholder='192.168.1.100'>"
-"<label for='port'>Port</label>"
-"<input type='number' id='port' placeholder='9100'>"
-"<label for='ssid'>WiFi SSID <span style='font-weight:400;color:#888'>(optional)</span></label>"
-"<input type='text' id='ssid' placeholder='Leave blank to keep current'>"
-"<label for='pass'>WiFi Password <span style='font-weight:400;color:#888'>(optional)</span></label>"
-"<input type='password' id='pass' placeholder='Leave blank to keep current'>"
-"<div class='btn-group'>"
-"<button class='btn btn-primary' onclick='saveSettings()'>Save</button>"
-"<button class='btn btn-secondary' onclick='loadSettings()'>Refresh</button>"
-"</div>"
-"<div id='saveStatus' class='status'></div>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Printer Type</h2>"
-"<label for='mode'>Bridge mode</label>"
-"<select id='mode' onchange='modeChanged()'>"
-"<option value='0'>Star printer (passthrough)</option>"
-"<option value='1'>Generic ESC/POS printer: Epson TM, Xprinter... (translate)</option>"
-"</select>"
-"<div id='genericOpts'>"
-"<label for='model'>Model name reported to the tablet</label>"
-"<input type='text' id='model' maxlength='31' placeholder='XP-58'>"
-"<label class='check'><input type='checkbox' id='paper'> Report paper present</label>"
-"<label for='interval'>Min. ms between status queries</label>"
-"<input type='number' id='interval' min='100' max='60000' placeholder='500'>"
-"</div>"
-"<label class='check'><input type='checkbox' id='tcpsrv'> Also act as a WiFi Star printer (TCP port 9100, beta)</label>"
-"<p class='muted' style='margin:-6px 0 12px'>For apps that print to a Star printer over WiFi: enter the bridge's IP "
-"address in the app. Changing this restarts the bridge.</p>"
-"<div class='btn-group'>"
-"<button class='btn btn-primary' onclick='saveSettings()'>Save</button>"
-"</div>"
-"<div id='modeStatus' class='status'></div>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Discover Printers</h2>"
-"<p style='font-size:.85rem;color:#666;margin-bottom:10px'>Scans the local network for printers on port 9100. Click a row to select it.</p>"
-"<div id='scanResults'></div>"
-"<div class='btn-group'>"
-"<button class='btn btn-primary' id='scanBtn' onclick='startScan()'>Scan Network</button>"
-"</div>"
-"<div id='scanStatus' class='status'></div>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Firmware</h2>"
-"<p class='muted' id='fwInfo' style='margin-bottom:10px'></p>"
-"<input type='file' id='fwFile' accept='.bin' style='margin-bottom:12px'>"
-"<div class='btn-group'>"
-"<button class='btn btn-primary' id='fwBtn' onclick='uploadFw()'>Upload and install</button>"
-"</div>"
-"<div id='fwStatus' class='status'></div>"
-"<p class='restart-note'>Use build/star_tsp_bridge.bin. The bridge restarts into the new firmware; "
-"if it fails to start properly it goes back to the current one automatically.</p>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Security</h2>"
-"<p class='muted' id='pwState' style='margin-bottom:10px'></p>"
-"<label for='newpw'>New admin password <span style='font-weight:400;color:#888'>(8-63 characters)</span></label>"
-"<input type='password' id='newpw' autocomplete='new-password'>"
-"<label for='newpw2'>Repeat password</label>"
-"<input type='password' id='newpw2' autocomplete='new-password'>"
-"<div class='btn-group'>"
-"<button class='btn btn-primary' onclick='setPassword(false)'>Set password</button>"
-"<button class='btn btn-secondary' id='rmPw' onclick='setPassword(true)'>Remove password</button>"
-"</div>"
-"<div id='pwStatus' class='status'></div>"
-"<p class='restart-note'>Forgot the password? Hold the setup button while powering on to start setup mode "
-"(no password needed there), then use Reset Settings.</p>"
-"</div>"
-
-"<div class='card'>"
-"<h2>Bridge Info</h2>"
-"<div id='bridgeInfo' style='font-size:.85rem;color:#555'></div>"
-"<div class='btn-group' style='margin-top:10px'>"
-"<button class='btn btn-warning' onclick='if(confirm(\"This will erase all settings and reboot.\"))resetSettings()'>Reset Settings</button>"
-"</div>"
-"</div>"
-
-"<script>"
-"async function api(url,opts){"
-"try{const r=await fetch(url,opts);return await r.json()}"
-"catch(e){return{error:e.message}}}"
-
-"async function loadSettings(){"
-"const d=await api('/api/settings');"
-"if(d.printer_mac)document.getElementById('mac').value=d.printer_mac;"
-"if(d.printer_ip)document.getElementById('ip').value=d.printer_ip;"
-"if(d.printer_port)document.getElementById('port').value=d.printer_port;"
-"if(d.wifi_ssid)document.getElementById('ssid').value=d.wifi_ssid;"
-"document.getElementById('pass').value='';"
-"document.getElementById('mode').value=String(d.bridge_mode||0);"
-"document.getElementById('model').value=d.printer_model||'';"
-"document.getElementById('paper').checked=!!d.paper_present;"
-"document.getElementById('interval').value=d.query_interval_ms||500;"
-"document.getElementById('tcpsrv').checked=!!d.tcp_server;"
-"modeChanged();"
-"}"
-"function modeChanged(){"
-"document.getElementById('genericOpts').style.display="
-"document.getElementById('mode').value==='1'?'block':'none';"
-"}"
-
-"async function saveSettings(){"
-"const sts=[document.getElementById('saveStatus'),document.getElementById('modeStatus')];"
-"const show=(c,t)=>sts.forEach(s=>{s.className='status '+c;s.textContent=t;s.style.display=''});"
-"show('info','Saving...');"
-"const v=id=>document.getElementById(id).value;"
-"const body=JSON.stringify({"
-"printer_mac:v('mac'),"
-"printer_ip:v('ip'),"
-"printer_port:parseInt(v('port'))||9100,"
-"wifi_ssid:v('ssid'),"
-"wifi_pass:v('pass'),"
-"bridge_mode:parseInt(v('mode'))||0,"
-"printer_model:v('model'),"
-"paper_present:document.getElementById('paper').checked,"
-"query_interval_ms:parseInt(v('interval'))||500,"
-"tcp_server:document.getElementById('tcpsrv').checked"
-"});"
-"const d=await api('/api/settings',{method:'PUT',body});"
-"if(d.status==='ok'){"
-"show('ok',d.reboot?'Saved. Restarting the bridge to apply...':'Saved.');"
-"if(!d.reboot)setTimeout(()=>sts.forEach(s=>s.style.display='none'),3000);"
-"loadInfo()}"
-"else{show('err','Error: '+(d.error||'unknown'))}"
-"}"
-
-"async function resetSettings(){"
-"const d=await api('/api/reset',{method:'POST'});"
-"alert(d.reboot?'Rebooting...':'Error: '+(d.error||'unknown'));"
-"}"
-"async function startScan(){"
-"const btn=document.getElementById('scanBtn');"
-"const st=document.getElementById('scanStatus');"
-"const sr=document.getElementById('scanResults');"
-"btn.disabled=true;st.className='status info';st.textContent='Scanning...';"
-"await api('/api/scan',{method:'POST'});"
-
-"const poll=setInterval(async()=>{"
-"const d=await api('/api/scan');"
-"sr.style.display='block';"
-"sr.innerHTML='';"
-"if(!d.results||!d.results.length){"
-"sr.innerHTML='<div style=\"padding:12px;color:#999;font-size:.85rem\">No printers found</div>';"
-"}else{"
-"d.results.forEach(r=>{"
-"const div=document.createElement('div');"
-"div.className='scan-item';"
-"const macDisplay=r.mac&&r.mac!=='xx:xx:xx:xx:xx:xx'?r.mac:'<em style=\"color:#999\">unknown</em>';"
-"div.innerHTML='<span><span class=\"ip\">'+r.ip+'</span><br><span class=\"mac\">'+macDisplay+'</span></span><span class=\"port\">:'+r.port+'</span>';"
-"div.onclick=function(){"
-"document.getElementById('mac').value=r.mac;"
-"document.getElementById('ip').value=r.ip;"
-"document.getElementById('port').value=r.port;"
-"sr.querySelectorAll('.scan-item').forEach(e=>e.classList.remove('selected'));"
-"div.classList.add('selected')"
-"};"
-"sr.appendChild(div)"
-"})"
-"}"
-"if(!d.scanning){"
-"clearInterval(poll);"
-"btn.disabled=false;"
-"const n=d.results?d.results.length:0;"
-"st.className='status '+(n?'ok':'info');"
-"st.textContent=n+' printer'+(n!==1?'s':'')+' found';"
-"setTimeout(()=>st.style.display='none',5000)"
-"}"
-"},800)"
-"}"
-
-"async function loadInfo(){"
-"const div=document.getElementById('bridgeInfo');"
-"const d=await api('/api/settings');"
-"const lines=[];"
-"if(d.printer_mac)lines.push('Printer MAC: '+d.printer_mac);"
-"lines.push('Printer IP: '+(d.printer_ip||'(not set)')+':'+d.printer_port);"
-"lines.push('Mode: '+(d.bridge_mode==1?'Generic ESC/POS':'Star'));"
-"div.textContent='';"
-"lines.forEach(t=>{const p=document.createElement('div');p.textContent=t;div.appendChild(p)});"
-"}"
-
-"const esc=s=>String(s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));"
-"function dot(c){return '<span class=\"dot '+c+'\"></span>'}"
-"function ago(s){if(s<60)return s+' s';if(s<3600)return Math.floor(s/60)+' min';return Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min'}"
-
-"async function loadStatus(){"
-"const d=await api('/api/status');if(d.error)return;"
-"document.getElementById('sub').textContent=d.hostname+' \u00b7 firmware '+d.firmware;"
-"const p=d.printer,w=d.wifi,b=d.bt,ls=d.last_status;"
-"const rows=["
-"['Printer',dot(p.available?'ok':'bad')+(p.available?'reachable':'not reachable')+' \u00b7 '+esc(p.ip||'(not set)')+':'+p.port+(p.session_open?' \u00b7 printing':'')],"
-"['Mode',p.mode==1?'Generic ESC/POS':'Star'],"
-"['Last status',ls?dot(ls.error?'bad':'ok')+esc(ls.text)+' <span class=\"muted\">('+ago(ls.age_s)+' ago)</span>':'<span class=\"muted\">none yet</span>'],"
-"['Bluetooth',dot(b.connected?'ok':(b.ready?'warn':'bad'))+(b.connected?'connected '+esc(b.client):(b.ready?'waiting for tablet':'starting'))+' \u00b7 '+esc(b.name)],"
-"['WiFi printer',!d.tcp_server.enabled?'<span class=\"muted\">off</span>':(d.tcp_server.running?dot(d.tcp_server.client?'ok':'warn')+'port '+d.tcp_server.port+(d.tcp_server.client?' \u00b7 client '+esc(d.tcp_server.client):' \u00b7 waiting for app'):dot('bad')+'not running')],"
-"['WiFi',d.setup_mode?'setup mode (access point)':dot(w.connected?'ok':'bad')+(w.connected?esc(w.ssid)+' \u00b7 '+w.ip+' \u00b7 '+w.rssi+' dBm':'not connected')],"
-"['Uptime',ago(d.uptime_s)+' \u00b7 free RAM '+Math.round(d.free_heap/1024)+' KB']"
-"];"
-"if(!d.password_set&&!d.setup_mode)rows.push(['Security',dot('warn')+'no admin password \u2014 anyone on this network can change settings']);"
-"document.getElementById('pwState').textContent=d.password_set?'An admin password is set. The browser asks for it when you open this page (any user name).':'No admin password is set.';"
-"document.getElementById('rmPw').style.display=d.password_set?'':'none';"
-"document.getElementById('fwInfo').textContent=d.ota.supported?"
-"'Running '+d.firmware+' from slot '+d.ota.running+(d.ota.pending_verify?' (new, confirming...)':''):"
-"'Updates over WiFi need the OTA partition table: flash once over USB with idf.py flash.';"
-"document.getElementById('fwBtn').disabled=!d.ota.supported;"
-"document.getElementById('status').innerHTML=rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('');"
-"}"
-
-"async function loadJobs(){"
-"const d=await api('/api/jobs');if(d.error)return;"
-"const el=document.getElementById('jobs');"
-"if(!d.jobs.length){el.innerHTML='No print jobs since the bridge started.';}"
-"else{"
-"const now=Date.now();"
-"const cls=r=>r==='printed'?'r-ok':(r.indexOf('sent')===0?'r-warn':'r-bad');"
-"el.innerHTML='<table><tr><th>Time</th><th>From</th><th>Size</th><th>Result</th></tr>'+"
-"d.jobs.map(j=>{const t=new Date(now-(d.uptime_s-j.start_s)*1000);"
-"return '<tr><td>'+t.toLocaleTimeString()+'</td><td>'+esc(j.source)+' '+esc(j.client)+'</td>'+"
-"'<td>'+(j.fwd/1024).toFixed(1)+' KB</td>'+"
-"'<td class=\"'+cls(j.result)+'\">'+esc(j.result)+(j.status!=='-'&&j.status!=='ok'?' \u00b7 '+esc(j.status):'')+'</td></tr>'}).join('')+'</table>';"
-"}"
-"document.getElementById('jobFoot').innerHTML=d.total_jobs+' jobs, '+d.polls+' status polls since start'+"
-"(d.capture_bytes?' \u00b7 <a href=\"/api/capture\">download raw data of last job</a> ('+(d.capture_bytes/1024).toFixed(1)+' KB)':'');"
-"}"
-
-"function uploadFw(){"
-"const f=document.getElementById('fwFile').files[0],st=document.getElementById('fwStatus'),btn=document.getElementById('fwBtn');"
-"const show=(c,t)=>{st.className='status '+c;st.textContent=t;st.style.display=''};"
-"if(!f)return show('err','Choose a .bin file first.');"
-"if(!confirm('Install '+f.name+' ('+Math.round(f.size/1024)+' KB)? The bridge will restart.'))return;"
-"btn.disabled=true;"
-"const x=new XMLHttpRequest();"
-"x.open('POST','/api/ota');"
-"x.upload.onprogress=e=>{if(e.lengthComputable)show('info','Uploading... '+Math.round(e.loaded*100/e.total)+'%')};"
-"x.onload=()=>{let d={};try{d=JSON.parse(x.responseText)}catch(e){}"
-"if(d.status==='ok'){show('ok','Installed. Restarting - this page reloads in 20 s.');setTimeout(()=>location.reload(),20000)}"
-"else{btn.disabled=false;show('err','Update failed: '+(d.error||('HTTP '+x.status)))}};"
-"x.onerror=()=>{btn.disabled=false;show('err','Upload failed (connection lost).')};"
-"show('info','Uploading... 0%');x.send(f);"
-"}"
-
-"async function setPassword(remove){"
-"const st=document.getElementById('pwStatus');"
-"const a=document.getElementById('newpw'),b=document.getElementById('newpw2');"
-"const show=(c,t)=>{st.className='status '+c;st.textContent=t;st.style.display=''};"
-"if(remove){if(!confirm('Remove the admin password?'))return;}"
-"else{if(a.value.length<8)return show('err','Password must be at least 8 characters.');"
-"if(a.value!==b.value)return show('err','The passwords do not match.');}"
-"const d=await api('/api/password',{method:'POST',body:JSON.stringify({password:remove?'':a.value})});"
-"a.value='';b.value='';"
-"if(d.status==='ok'){show('ok',remove?'Password removed.':'Password set. Reload the page and sign in with it (any user name).');loadStatus();}"
-"else show('err','Error: '+(d.error||'unknown'));"
-"}"
-
-"async function testPrint(){"
-"const btn=document.getElementById('testBtn'),st=document.getElementById('testStatus');"
-"btn.disabled=true;st.className='status info';st.textContent='Sending test page...';st.style.display='';"
-"const d=await api('/api/test_print',{method:'POST'});"
-"btn.disabled=false;"
-"if(d.status==='ok'){st.className='status ok';st.textContent='Test page sent to the printer.'}"
-"else{st.className='status err';st.textContent='Test print failed: '+(d.error||'unknown')}"
-"setTimeout(()=>st.style.display='none',6000);"
-"}"
-
-"loadSettings();loadInfo();loadStatus();loadJobs();"
-"setInterval(()=>{loadStatus();loadJobs()},3000);"
-"</script>"
-"</body></html>";
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[]   asm("_binary_index_html_end");
 
 static esp_err_t index_handler(httpd_req_t *req) {
     REQUIRE_AUTH(req);
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_send(req, s_index_html, strlen(s_index_html));
+    httpd_resp_send(req, index_html_start, index_html_end - index_html_start - 1);
     return ESP_OK;
 }
 

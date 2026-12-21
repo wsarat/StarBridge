@@ -11,6 +11,7 @@
 #include "nvs_settings.h"
 #include "http_server.h"
 #include "star_translate.h"
+#include "mirror_printer.h"
 #include "led_status.h"
 #include "job_log.h"
 #include "client_io.h"
@@ -679,6 +680,7 @@ static bool process_buffer(uint8_t *buf, uint16_t *buf_len, bool flush_tail) {
         uint16_t remaining = len - pos;
         if (!flush_tail && incomplete_command_len(buf + pos, remaining)) {
             // Keep the partial command for the next packet.
+            mirror_feed(buf, pos);   // copy what was processed to the 2nd printer
             memmove(buf, buf + pos, remaining);
             *buf_len = remaining;
             ESP_LOGI(TAG, "Holding %d-byte partial command", remaining);
@@ -703,6 +705,7 @@ static bool process_buffer(uint8_t *buf, uint16_t *buf_len, bool flush_tail) {
             pos = boundary;
         }
     }
+    mirror_feed(buf, len);   // copy to the second printer (if enabled)
     *buf_len = 0;
     return false;
 }
@@ -733,6 +736,7 @@ static void frontend_process(frontend_t *f, bool flush_tail) {
         ESP_LOGI(TAG, "New %s client %s, resolving model info", f->source, f->client);
         resolve_model_info(f->client_mac);
         star_translate_reset();
+        mirror_new_connection();
     }
 
     s_client_send = f->send;
@@ -746,6 +750,7 @@ static void frontend_process(frontend_t *f, bool flush_tail) {
 
 void frontend_on_data(frontend_t *f, const uint8_t *data, uint16_t len) {
     job_log_note_rx(f->source, f->client, data, len);
+    mirror_note_activity();
     f->holding_tail = false;   // new bytes: re-parse on the next idle gap
 
     if (f->buf_len + len > f->buf_size) {
@@ -855,6 +860,9 @@ void app_main(void) {
 
     /* Initialize bridge mode (generic ESC/POS translator). */
     star_translate_set_forward(forward_to_wifi_printer);
+    mirror_init();
+    mirror_configure(settings.mirror_enabled, settings.mirror_type, settings.mirror_ip,
+                     settings.mirror_port, settings.mirror_mac);
     star_bridge_set_mode(
         settings.bridge_mode == SETTINGS_BRIDGE_MODE_GENERIC
             ? GENERIC_MODE : STARLINE_MODE);
